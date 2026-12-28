@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenClip
+Comment=Your clips, the editor and the settings of the replay recorder
+Exec=openclip-ui
+Icon=openclip-ui
+Categories=AudioVideo;Video;Recorder;
+Keywords=clip;replay;recorder;capture;
+StartupNotify=false

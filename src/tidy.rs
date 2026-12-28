@@ -63,6 +63,7 @@ pub fn run() {
     let l = list(&media::scan(&s.folder), s.limit_gb, &|p| favorites.iter().any(|f| f == p));
     if !l.is_empty() {
         unsafe {
+            #[cfg(windows)]
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
             crate::log::note(format!("Storage limit of {} GB: {} of {} clips went to the recycle bin", s.limit_gb, media::recycle(&l, true).0.len(), l.len()));
         }

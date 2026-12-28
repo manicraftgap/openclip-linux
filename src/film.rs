@@ -10,18 +10,15 @@
 use crate::audio::{self, AudioShared, FRAME, RATE, SILENT_FRAME};
 use crate::h264::{self, Filler, StreamInfo};
 use crate::mp4::{self, bx, u16b, u32b, zeros, Frame};
+use crate::os::{local_time, open_alone, SYSTEMTIME, WM_APP};
 use crate::recorder::{clip_path, Naming, Shared};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, SYSTEMTIME, WPARAM};
-use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// Posted to the tray window. wParam is one of the numbers below.
 pub const WM_APP_FILM: u32 = WM_APP + 10;
@@ -140,8 +137,7 @@ impl Drop for Film {
 }
 
 fn tell(shared: &Shared, what: usize) -> bool {
-    let hwnd = shared.notify.load(Ordering::Relaxed);
-    hwnd != 0 && unsafe { PostMessageW(HWND(hwnd as *mut _), WM_APP_FILM, WPARAM(what), LPARAM(0)) }.is_ok()
+    crate::os::post(shared.notify.load(Ordering::Relaxed), WM_APP_FILM, what)
 }
 
 /// SAVED or FULL, with the recording. Without a message it must not wait for the next one.
@@ -317,7 +313,7 @@ fn head() -> Vec<u8> {
 /// The two new files of a recording. They have the same name: after a crash, only the name says that they belong together.
 fn pair(folder: &Path, name: &str) -> io::Result<((File, PathBuf), (File, PathBuf))> {
     // Others can read, but only this program writes.
-    let make = |p: &Path| File::options().read(true).write(true).create_new(true).share_mode(1).open(p);
+    let make = |p: &Path| open_alone(p, true);
     let mut i = 1;
     loop {
         let name = if i > 1 { format!("{name} {i}") } else { name.to_string() };
@@ -343,7 +339,7 @@ impl Writer {
         if crate::media::free_space(&s.folder).map_or(false, |f| f < RESERVE) {
             return Err(ErrorKind::StorageFull.into());
         }
-        let t = unsafe { GetLocalTime() };
+        let t = local_time();
         let name = format!("Recording {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
         let ((mut data, a), (mut list, b)) = pair(&s.folder, &name)?;
         data.write_all(&head())?;
@@ -838,7 +834,7 @@ fn finish(mut f: File, data: &Path, list: &Path, folder: &Path, name: &Naming, c
         match write() {
             Ok(()) => break film,
             // The disk is full, or the drive cannot have a larger file. The last seconds make place for the index.
-            Err(e) if tries < 3 && matches!(e.raw_os_error(), Some(112 | 223)) => {
+            Err(e) if tries < 3 && crate::os::is_full(&e) => {
                 println!("no place for the index: {e}");
                 tries += 1;
                 shorter = true;
@@ -892,7 +888,7 @@ fn first_bad(f: &mut File, l: &[(u64, u32, bool)]) -> io::Result<Option<u64>> {
 /// The folders with recordings that are not complete are in this file, one in each line. The user can select another
 /// folder while a recording goes on, and a drive can be away.
 fn place() -> PathBuf {
-    crate::settings::Settings::path().with_file_name("openclip-recording.txt")
+    crate::os::state_file("openclip-recording.txt")
 }
 
 fn folders() -> Vec<PathBuf> {
@@ -969,16 +965,15 @@ fn rescue(folder: &Path, name: &Naming) -> (Vec<PathBuf>, bool) {
     let (mut saved, mut again) = (vec![], false);
     for p in left.iter().filter(|p| p.with_extension(LIST).exists()) {
         // This fails while a recording goes on in it.
-        let f = File::options().read(true).write(true).share_mode(1).open(p);
+        let f = open_alone(p, false);
         match f.and_then(|f| finish(f, p, &p.with_extension(LIST), folder, name, true)) {
             Ok(p) => saved.push(p),
             Err(e) => {
                 println!("{}: {e}", p.display());
                 // The file is in use: a recording goes on in it. And another error comes again every 30 seconds.
-                const IN_USE: i32 = 32;
                 static TOLD: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
                 let (mut told, this) = (TOLD.lock().unwrap(), (p.clone(), e.to_string()));
-                if e.raw_os_error() != Some(IN_USE) && !told.contains(&this) {
+                if !crate::os::is_in_use(&e) && !told.contains(&this) {
                     crate::log::fault(format!("A recording from before cannot be completed: {e}"));
                     told.push(this);
                 }

@@ -1,0 +1,488 @@
+//! Sound with PipeWire: all that goes to the speakers (the monitor of the output), and the microphone.
+//! PipeWire converts each device to 48 kHz stereo, and follows when the user changes the default device.
+//!
+//! Sync rule: as on Windows, see `lanes.rs`. PipeWire gives each packet the time of its cycle on the same clock as the
+//! frames of the video, so there is nothing to measure.
+//!
+//! Not here yet: a track of its own for the voice chat. Then lane 1 gets the sound of that program.
+
+use crate::av::{self, ff};
+pub use crate::lanes::*;
+use crate::os::{now, thread_id, Waker};
+use crate::pw::{self, sys, Link};
+use pipewire::keys::*;
+use pipewire::properties::properties;
+use pipewire::spa::{param::ParamType, pod::Pod, pod::Property, utils::Direction, utils::SpaTypes};
+use pipewire::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
+use std::cell::{Cell, RefCell};
+use std::io::{Error, Result};
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// The decoder gives input sample s at position s + AAC_DELAY. The encoder of FFmpeg is 1024 samples late, and `Aac`
+/// starts with one silent frame more, so that there is one frame out for each frame in. The test below measures both.
+pub const AAC_DELAY: i64 = 2 * FRAME;
+
+/// Packets can come this late and still be mixed.
+const MARGIN: i64 = RATE * 150 / 1000;
+/// No device is believed to be later than this. With more, its sound would come after `MARGIN` and be lost.
+const MOST_DELAY: i64 = 100_000_000;
+/// The encoder is faster with many frames in one run.
+const EVERY: i64 = 250_000_000;
+
+const NS: i64 = 1_000_000_000;
+
+type Lanes = Rc<RefCell<[Lane; 3]>>;
+
+/// The format of all sound here: 48 kHz, stereo, 16 bits.
+fn format(channels: u32) -> Vec<u8> {
+    use pipewire::spa::param::audio::{AudioFormat, AudioInfoRaw};
+    let mut f = AudioInfoRaw::new();
+    f.set_format(AudioFormat::S16LE);
+    f.set_rate(RATE as u32);
+    f.set_channels(channels);
+    let mut at = [0; 64];
+    let names = if channels == 1 { [sys::SPA_AUDIO_CHANNEL_MONO, 0] } else { [sys::SPA_AUDIO_CHANNEL_FL, sys::SPA_AUDIO_CHANNEL_FR] };
+    at[..2].copy_from_slice(&names);
+    f.set_position(at);
+    pw::param(SpaTypes::ObjectParamFormat, ParamType::EnumFormat, f.into())
+}
+
+/// More buffers than usual: when a game needs all the processors, this thread can be late.
+fn buffers() -> Vec<u8> {
+    pw::param(SpaTypes::ObjectParamBuffers, ParamType::Buffers, vec![Property::new(sys::SPA_PARAM_BUFFERS_buffers, pw::range(16, 4, 64))])
+}
+
+/// The open sound of the output, or the microphone. It ends when this ends.
+struct Source {
+    _news: StreamListener<()>,
+    _stream: StreamRc,
+    /// PipeWire has no device for it now, for example when the only output is unplugged.
+    failed: Rc<Cell<bool>>,
+}
+
+/// The last line in the log about a source. It is there one time, and not for each try.
+type Told = Rc<RefCell<String>>;
+
+fn tell(told: &Told, line: String) {
+    if *told.borrow() != line {
+        crate::log::note(line.clone());
+        *told.borrow_mut() = line;
+    }
+}
+
+impl Source {
+    /// `want`: the name of the device in PipeWire (`node.name`). Empty = the default one.
+    fn open(link: &Link, mic: bool, want: &str, lanes: &Lanes, start: i64, sh: &Arc<AudioShared>, told: &Told) -> Result<Source> {
+        let what = if mic { "Microphone" } else { "Desktop sound" };
+        let mut p = properties! {
+            *MEDIA_TYPE => "Audio",
+            *MEDIA_CATEGORY => "Capture",
+            *MEDIA_ROLE => "Production",
+            *MEDIA_NAME => what,
+            *APP_NAME => "OpenClip",
+            *NODE_NAME => if mic { "openclip.microphone" } else { "openclip.desktop" },
+        };
+        if !mic {
+            p.insert(*STREAM_CAPTURE_SINK, "true");
+            // Without a sound the output can sleep, as if nobody listened.
+            p.insert(*NODE_PASSIVE, "true");
+        }
+        if !want.is_empty() {
+            p.insert(*TARGET_OBJECT, want);
+        }
+        let stream = StreamRc::new(link.core.clone(), "OpenClip", p).map_err(pw::err(what))?;
+        let (lanes, sh, told, failed) = (lanes.clone(), sh.clone(), told.clone(), Rc::new(Cell::new(false)));
+        let (sh2, failed2) = (sh.clone(), failed.clone());
+        let lane = if mic { 2 } else { 0 };
+        let news = stream
+            .add_local_listener::<()>()
+            .state_changed(move |_, _, _, new| {
+                failed2.set(matches!(new, StreamState::Error(_)));
+                match new {
+                    StreamState::Streaming => {
+                        sh2.opens.fetch_add(1, Ordering::Relaxed);
+                        tell(&told, format!("{what}: on"));
+                    }
+                    StreamState::Error(e) => tell(&told, format!("{what}: {e}")),
+                    _ => {}
+                }
+            })
+            .process(move |stream, _| {
+                // How long ago the first sample of a packet was at the device. For the monitor of an output this is nothing.
+                let delay = stream.time().map_or(0, |t| t.delay() as i128 * NS as i128 * t.rate().num as i128 / t.rate().denom.max(1) as i128);
+                let delay = (delay as i64).clamp(0, MOST_DELAY);
+                loop {
+                    // Safe: the buffer belongs to us until it goes back.
+                    unsafe {
+                        let b = stream.dequeue_raw_buffer();
+                        if b.is_null() {
+                            break;
+                        }
+                        if let Some((pcm, silent)) = sound_in(b) {
+                            let n = pcm.len() as i64 / 2;
+                            let ts = if (*b).time > 0 { (*b).time as i64 - delay } else { now() - n * NS / RATE };
+                            lanes.borrow_mut()[lane].packet(to_pos(ts, start), n, (!silent).then_some(pcm), &sh);
+                        }
+                        stream.queue_raw_buffer(b);
+                    }
+                }
+            })
+            .register()
+            .map_err(pw::err(what))?;
+        let (f, b) = (format(2), buffers());
+        let mut params = [Pod::from_bytes(&f).unwrap(), Pod::from_bytes(&b).unwrap()];
+        stream.connect(Direction::Input, None, StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params).map_err(pw::err(what))?;
+        Ok(Source { _news: news, _stream: stream, failed })
+    }
+}
+
+/// The samples in a buffer, and if PipeWire says that they are silence.
+unsafe fn sound_in<'a>(b: *mut pipewire::sys::pw_buffer) -> Option<(&'a [i16], bool)> {
+    let s = &*(*b).buffer;
+    if s.n_datas == 0 || (*s.datas).data.is_null() || (*s.datas).chunk.is_null() {
+        return None;
+    }
+    let (d, c) = (&*s.datas, &*(*s.datas).chunk);
+    let from = c.offset.min(d.maxsize);
+    let n = c.size.min(d.maxsize - from) as usize / 4 * 2;
+    let p = (d.data as *const u8).add(from as usize) as *const i16;
+    (n > 0 && p.is_aligned()).then(|| (std::slice::from_raw_parts(p, n), c.flags as u32 & sys::SPA_CHUNK_FLAG_EMPTY != 0))
+}
+
+/// The sample position of a moment. `start` is the moment of video frame 0.
+fn to_pos(ts: i64, start: i64) -> i64 {
+    ((ts - start) as i128 * RATE as i128 / NS as i128) as i64
+}
+
+/// The audio thread. `start` is the moment of video frame 0.
+/// `desktop` and `mic`: None = off, else the name of the device (empty = the default one).
+pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<&str>) -> Result<()> {
+    println!("thread audio {}", thread_id());
+    let link = Link::new(None)?;
+    // A save ends the sleep of this thread: it wants the newest sound at once.
+    let waker = Waker::new()?;
+    let woken = Rc::new(Cell::new(false));
+    let woken2 = woken.clone();
+    let _io = link.main.loop_().add_io(waker.fd(), pipewire::spa::support::system::IoFlags::IN, move |fd| {
+        let mut b = [0u8; 8];
+        unsafe { libc::read(std::os::fd::AsRawFd::as_raw_fd(fd), b.as_mut_ptr() as *mut _, 8) };
+        woken2.set(true);
+    });
+    *sh.waker.lock().unwrap() = Some(waker);
+
+    let mut coder = Coder::new()?;
+    let flushed = {
+        // After an error the rings can end at different places.
+        let mut r = sh.rings.lock().unwrap();
+        let end = r.iter().map(|r| r.end()).max().unwrap_or(0);
+        r.iter_mut().for_each(|r| r.fill(end));
+        end as i64 * FRAME
+    };
+    // The game or all desktop sound, the voice chat, and the microphone.
+    let lanes: Lanes = Rc::new(RefCell::new([0, 1, 2].map(|_| Lane::new(flushed))));
+    let mut sources = vec![];
+    for (mic, want) in [(false, desktop), (true, mic)] {
+        if let Some(want) = want {
+            let told = Told::default();
+            sources.push((Source::open(&link, mic, want, &lanes, start, &sh, &told)?, mic, want, told));
+            sh.devices.lock().unwrap()[mic as usize] = if want.is_empty() { "default".into() } else { want.into() };
+        }
+    }
+    // More than one source: the parts get their own rings and encoders. After an error they are there already.
+    let mut coders: Vec<Coder> = vec![];
+    if sources.len() > 1 || sh.rings.lock().unwrap().len() > 1 {
+        let mut r = sh.rings.lock().unwrap();
+        if r.len() == 1 {
+            let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
+            r.extend(parts);
+        }
+        coders = (0..3).map(|_| Coder::new_quiet()).collect::<Result<_>>()?;
+    }
+    let mut pcm = [0i16; FRAME as usize * 2];
+    let mut parts_pcm = [[0i16; FRAME as usize * 2]; 3];
+    let mut next = now();
+    let mut look_at = 0;
+    while !sh.quit.load(Ordering::Relaxed) {
+        // PipeWire wakes this thread for each packet. That is short work: the packet goes to its lane.
+        link.wait(((next - now()) / 1_000_000 + 1).clamp(0, 250));
+        if link.is_gone() {
+            return Err(Error::other("PipeWire ended"));
+        }
+        let t = now();
+        if !woken.replace(false) && t < next {
+            continue;
+        }
+        next = t + EVERY;
+        // No device was there. Look for one from time to time.
+        if t >= look_at {
+            look_at = t + 2 * NS;
+            for (s, mic, want, told) in sources.iter_mut().filter(|s| s.0.failed.get()) {
+                *s = Source::open(&link, *mic, want, &lanes, start, &sh, told)?;
+            }
+        }
+        let mut lanes = lanes.borrow_mut();
+        while lanes[0].flushed + FRAME <= to_pos(t, start) - MARGIN {
+            let mut on = [0, 1, 2].map(|i| lanes[i].take(&mut parts_pcm[i]));
+            if on[2] {
+                on[2] = mic_level(&mut parts_pcm[2], sh.mic_volume.load(Ordering::Relaxed));
+            }
+            if on.contains(&true) {
+                for (k, o) in pcm.iter_mut().enumerate() {
+                    let sum: i32 = (0..3).filter(|i| on[*i]).map(|i| parts_pcm[i][k] as i32).sum();
+                    *o = sum.clamp(-32768, 32767) as i16;
+                }
+            }
+            coder.frame(&mut pcm, on.contains(&true), &mut |f| sh.rings.lock().unwrap()[0].push(f))?;
+            for (i, c) in coders.iter_mut().enumerate() {
+                c.frame(&mut parts_pcm[i], on[i], &mut |f| sh.rings.lock().unwrap()[i + 1].push(f))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// AAC with the encoder of FFmpeg.
+pub struct Aac {
+    coder: av::Coder,
+    // One input and one output, used again for each frame.
+    frame: av::Frame,
+    packet: av::Packet,
+    time: i64,
+}
+
+impl Aac {
+    pub fn new() -> Result<Self> {
+        Self::with(AAC_BITRATE)
+    }
+
+    pub fn with(bitrate: u32) -> Result<Self> {
+        let mut c = av::Coder::encoder("aac")?;
+        let mut frame = av::Frame::new()?;
+        c.sample_rate = RATE as i32;
+        c.sample_fmt = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP;
+        c.time_base = ff::AVRational { num: 1, den: RATE as i32 };
+        c.bit_rate = bitrate as i64;
+        c.profile = ff::AV_PROFILE_AAC_LOW;
+        (frame.nb_samples, frame.sample_rate) = (FRAME as i32, RATE as i32);
+        frame.format = ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP as i32;
+        unsafe {
+            ff::av_channel_layout_default(&mut c.ch_layout, 2);
+            ff::av_channel_layout_default(&mut frame.ch_layout, 2);
+        }
+        // The default search of FFmpeg 9 takes 29 ms for one second of sound on a slow processor, and this one 11 ms.
+        c.open(&[("aac_coder", "fast".into())])?;
+        frame.allocate()?;
+        let mut a = Aac { coder: c, frame, packet: av::Packet::new()?, time: 0 };
+        // The first frame gives nothing. From now on there is one out for each one in.
+        a.encode(&[0; FRAME as usize * 2], &mut |_| ())?;
+        Ok(a)
+    }
+
+    /// Encode one block of 1024 stereo samples. Each finished AAC frame goes to `sink`.
+    pub fn encode(&mut self, pcm: &[i16], sink: &mut dyn FnMut(&[u8])) -> Result<()> {
+        assert_eq!(pcm.len(), FRAME as usize * 2);
+        self.frame.writable()?;
+        for c in 0..2 {
+            // Safe: `allocate` made a plane with 1024 numbers for each channel.
+            let out = unsafe { std::slice::from_raw_parts_mut(self.frame.data[c] as *mut f32, FRAME as usize) };
+            for (o, s) in out.iter_mut().zip(pcm.chunks_exact(2)) {
+                *o = s[c] as f32 / 32768.0;
+            }
+        }
+        self.frame.pts = self.time;
+        self.time += FRAME;
+        self.coder.send(Some(&self.frame))?;
+        while self.coder.receive(&mut self.packet)? {
+            if self.packet.size > 0 {
+                sink(self.packet.bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// All devices that are there now: the id, and the name for people. True = microphones.
+pub fn devices(mic: bool) -> Vec<(String, String)> {
+    let list = || -> Result<Vec<(String, String)>> {
+        let link = Link::new(None)?;
+        let registry = link.core.get_registry_rc().map_err(pw::err("the list of devices"))?;
+        let found = Rc::new(RefCell::new(vec![]));
+        let found2 = found.clone();
+        let want = if mic { "Audio/Source" } else { "Audio/Sink" };
+        let _news = registry
+            .add_listener_local()
+            .global(move |g| {
+                let Some(p) = g.props else { return };
+                let kind = p.get(*MEDIA_CLASS).unwrap_or("");
+                // Also "Audio/Source/Virtual": a microphone after a noise filter.
+                if kind.starts_with(want) || kind == "Audio/Duplex" {
+                    if let Some(id) = p.get(*NODE_NAME) {
+                        found2.borrow_mut().push((id.to_string(), p.get(*NODE_DESCRIPTION).unwrap_or(id).to_string()));
+                    }
+                }
+            })
+            .register();
+        // The answer to this comes after all the objects.
+        let done = Rc::new(Cell::new(false));
+        let done2 = done.clone();
+        let last = link.core.sync(0).map_err(pw::err("PipeWire"))?;
+        let _end = link.core.add_listener_local().done(move |id, seq| done2.set(done2.get() || (id == 0 && seq == last))).register();
+        let t = std::time::Instant::now();
+        while !done.get() && !link.is_gone() && t.elapsed().as_secs() < 2 {
+            link.wait(100);
+        }
+        let v = found.borrow().clone();
+        Ok(v)
+    };
+    list().unwrap_or_default()
+}
+
+/// Play a WAV file with 16 bits and one channel (see sound.rs). Returns when it is over.
+pub fn play(wav: &[u8]) -> Result<()> {
+    let samples: Rc<Vec<u8>> = Rc::new(wav.get(44..).unwrap_or_default().to_vec());
+    let link = Link::new(None)?;
+    let p = properties! {
+        *MEDIA_TYPE => "Audio",
+        *MEDIA_CATEGORY => "Playback",
+        *MEDIA_ROLE => "Notification",
+        *MEDIA_NAME => "Clip",
+        *APP_NAME => "OpenClip",
+        *NODE_NAME => "openclip.sound",
+    };
+    let stream = StreamRc::new(link.core.clone(), "OpenClip", p).map_err(pw::err("the sound"))?;
+    let end = Rc::new(Cell::new(None));
+    let (end2, end3, at) = (end.clone(), end.clone(), Cell::new(0));
+    let _news = stream
+        .add_local_listener::<()>()
+        .state_changed(move |_, _, _, new| {
+            if let StreamState::Error(e) = new {
+                end2.set(Some(Err(Error::other(e))));
+            }
+        })
+        .drained(move |_, _| end3.set(Some(Ok(()))))
+        .process(move |stream, _| {
+            let Some(mut b) = stream.dequeue_buffer() else { return };
+            let Some(d) = b.datas_mut().first_mut() else { return };
+            let rest = &samples[at.get()..];
+            let mut n = 0;
+            if let Some(out) = d.data() {
+                n = rest.len().min(out.len()) & !1;
+                out[..n].copy_from_slice(&rest[..n]);
+            }
+            let c = d.chunk_mut();
+            (*c.offset_mut(), *c.stride_mut(), *c.size_mut()) = (0, 2, n as u32);
+            at.set(at.get() + n);
+            drop(b);
+            if n == 0 {
+                let _ = stream.flush(true);
+            }
+        })
+        .register()
+        .map_err(pw::err("the sound"))?;
+    let f = format(1);
+    let mut params = [Pod::from_bytes(&f).unwrap()];
+    stream.connect(Direction::Output, None, StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params).map_err(pw::err("the sound"))?;
+    let t = std::time::Instant::now();
+    loop {
+        link.wait(100);
+        if let Some(r) = end.take() {
+            return r;
+        }
+        if link.is_gone() || t.elapsed().as_secs() > 5 {
+            return Err(Error::other("no device plays it"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(frames: &[Vec<u8>]) -> Vec<f32> {
+        let mut d = av::Coder::decoder(ff::AVCodecID::AV_CODEC_ID_AAC).unwrap();
+        d.sample_rate = RATE as i32;
+        unsafe { ff::av_channel_layout_default(&mut d.ch_layout, 2) };
+        // The two bytes that `mp4.rs` writes for this format.
+        d.set_header(&[0x11, 0x90]).unwrap();
+        d.open(&[]).unwrap();
+        let mut f = av::Frame::new().unwrap();
+        let mut out = vec![];
+        for x in frames {
+            d.send_packet(Some(&av::Packet::of(x).unwrap())).unwrap();
+            while d.receive_frame(&mut f).unwrap() {
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts(f.data[0] as *const f32, f.nb_samples as usize) });
+            }
+        }
+        out
+    }
+
+    /// Where is a click after the encoder and the decoder? The second click shows that the silence rule does not move the
+    /// sound, and the third one the same for a part that starts with silence.
+    #[test]
+    fn the_delay_of_the_encoder() {
+        crate::av::quiet();
+        for quiet in [false, true] {
+            let mut c = if quiet { Coder::new_quiet() } else { Coder::new() }.unwrap();
+            let clicks = [5000i64, 48_000 + 777, 100_000];
+            let mut frames: Vec<Vec<u8>> = vec![];
+            for k in 0..120 {
+                let mut pcm = [0i16; FRAME as usize * 2];
+                let mut on = false;
+                for i in 0..FRAME {
+                    if clicks.iter().any(|c| (0..24).contains(&(k * FRAME + i - c))) {
+                        let v = if (k * FRAME + i) / 6 % 2 == 0 { 26_000 } else { -26_000 };
+                        (pcm[i as usize * 2], pcm[i as usize * 2 + 1], on) = (v, v, true);
+                    }
+                }
+                let before = frames.len();
+                c.frame(&mut pcm, on, &mut |f| frames.push(f.to_vec())).unwrap();
+                assert_eq!(frames.len(), before + 1, "one frame out for each frame in");
+            }
+            let pcm = decode(&frames);
+            for at in clicks {
+                let near = (at + AAC_DELAY - 2000).max(0) as usize..(at + AAC_DELAY + 2000) as usize;
+                let top = pcm[near.clone()].iter().map(|v| v.abs()).fold(0f32, f32::max);
+                let first = near.clone().find(|i| pcm[*i].abs() > top * 0.5).unwrap() as i64;
+                println!("quiet start: {quiet}, click at {at}: found at {first}, loudness {top:.2}");
+                assert!(top > 0.4 && (first - at - AAC_DELAY).abs() <= 6);
+            }
+        }
+    }
+
+    /// The bytes in `SILENT_FRAME` are silence for this decoder too, and they fit between frames of this encoder.
+    #[test]
+    fn silent_frames() {
+        crate::av::quiet();
+        let pcm = decode(&vec![SILENT_FRAME.to_vec(); 5]);
+        assert!(pcm.len() == 5 * FRAME as usize && pcm.iter().all(|v| *v == 0.0));
+    }
+
+    /// Measurement: the time for one minute of sound.
+    #[test]
+    #[ignore]
+    fn time_for_one_minute() {
+        let mut a = Aac::new().unwrap();
+        let mut r = 1u32;
+        let t = std::time::Instant::now();
+        let mut bytes = 0;
+        for k in 0..60 * RATE / FRAME {
+            let mut pcm = [0i16; FRAME as usize * 2];
+            for (i, s) in pcm.iter_mut().enumerate() {
+                r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+                *s = (((k * FRAME * 2 + i as i64) as f32 * 0.03).sin() * 9000.0) as i16 + (r >> 20) as i16;
+            }
+            a.encode(&pcm, &mut |f| bytes += f.len()).unwrap();
+        }
+        println!("{:.0} ms, {:.0} kbit/s", t.elapsed().as_secs_f64() * 1000.0, bytes as f64 * 8.0 / 60_000.0);
+    }
+
+    /// What PipeWire has now. Needs a session.
+    #[test]
+    #[ignore]
+    fn list_of_devices() {
+        pipewire::init();
+        println!("outputs {:?}\nmicrophones {:?}", devices(false), devices(true));
+    }
+}

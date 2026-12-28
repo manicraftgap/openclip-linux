@@ -508,18 +508,13 @@ pub fn settle_well(from: &Path, to: &Path) -> io::Result<std::path::PathBuf> {
 /// Give a complete file its name. It never replaces a file: a clip and a recording can get the same name at the
 /// same moment. Then the second one gets a number.
 pub fn settle(from: &Path, to: &Path) -> io::Result<std::path::PathBuf> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
-    use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-    let (a, stem) = (wide(from), to.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let stem = to.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut at = to.to_path_buf();
     for i in 2.. {
-        let b = wide(&at);
-        match unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) } {
+        match crate::os::rename_new(from, &at) {
             Ok(()) => return Ok(at),
             Err(_) if at.exists() && i < 1000 => at = to.with_file_name(format!("{stem} {i}.mp4")),
-            Err(e) => return Err(io::Error::from_raw_os_error(e.code().0 & 0xffff)),
+            Err(e) => return Err(e),
         }
     }
     unreachable!()
@@ -618,11 +613,7 @@ mod start_code_tests {
     /// Measurement: a frame of 25 KB, as in full motion at 12 Mbit/s and 60 fps.
     #[test]
     fn start_code_speed() {
-        let cyc = || unsafe {
-            let mut c = 0u64;
-            crate::recorder::QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut c);
-            c
-        };
+        let cyc = crate::os::thread_cycles;
         let mut seed = 3;
         let mut v = vec![0, 0, 0, 1, 0x41];
         // An encoder never makes 0 0 0 to 0 0 3 inside a frame.
@@ -634,7 +625,7 @@ mod start_code_tests {
                 out.clear();
                 f(std::hint::black_box(&v), &mut out, &mut a, &mut b);
             }
-            println!("{name}: {:.1} thousand cycles per frame of 25 KB", (cyc() - c) as f64 / 2e6);
+            println!("{name}: {:.1} thousand {} per frame of 25 KB", (cyc() - c) as f64 / 2e6, crate::os::CYCLES);
         }
     }
 }

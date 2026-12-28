@@ -1,8 +1,8 @@
-//! Settings. They are in the text file `openclip.ini` next to the program file.
-//! No registry and no hidden folder: the program is portable.
+//! Settings. They are in the text file `openclip.ini`: on Windows next to the program file, on Linux in
+//! `~/.config/openclip`. No registry.
 
+use crate::os::{code_page, videos, SYSTEMTIME};
 use std::path::PathBuf;
-use windows::Win32::Foundation::SYSTEMTIME;
 
 /// The parts of a clip name that the program fills in, in their order.
 pub const TOKENS: [&str; 3] = ["{game}", "{date}", "{time}"];
@@ -80,22 +80,6 @@ pub fn clip_name(pattern: &str, game: Option<&str>, t: SYSTEMTIME, date: u32) ->
     if n.is_empty() { format!("OpenClip {date} {time}") } else { n }
 }
 
-/// The Videos folder of this user. It can be on another drive.
-fn videos() -> PathBuf {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
-    unsafe {
-        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
-            let t = p.to_string();
-            CoTaskMemFree(Some(p.0 as *const _));
-            if let Ok(t) = t {
-                return t.into();
-            }
-        }
-    }
-    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into())).join("Videos")
-}
-
 /// A key that saves a clip, and the length of that clip.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Key {
@@ -146,6 +130,8 @@ pub struct Settings {
     pub hotkey_mods: u32,
     /// The other keys, each with its own length.
     pub more: Vec<Key>,
+    /// The replay holds at least so many seconds, also when no key needs them. For `openclip --save 120`. 0 = no wish.
+    pub buffer_seconds: u32,
     /// The key that starts and stops a recording. 0 = no key.
     pub record_vk: u32,
     pub record_mods: u32,
@@ -207,6 +193,7 @@ impl Default for Settings {
             hotkey_vk: 0x77,
             hotkey_mods: 0,
             more: vec![],
+            buffer_seconds: 0,
             record_vk: 0x77,
             record_mods: 2,
             limit_gb: 0,
@@ -281,18 +268,9 @@ pub fn read_text(path: &std::path::Path) -> std::io::Result<String> {
     })
 }
 
-fn code_page(d: &[u8]) -> String {
-    use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
-    // One byte is never more than one unit.
-    let mut v = vec![0u16; d.len()];
-    let n = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), d, Some(&mut v)) };
-    String::from_utf16_lossy(&v[..n.max(0) as usize])
-}
-
 impl Settings {
     pub fn path() -> PathBuf {
-        let exe = crate::app::exe().unwrap_or_else(|_| PathBuf::from("openclip.exe"));
-        exe.with_file_name("openclip.ini")
+        crate::os::config_file("openclip.ini")
     }
 
     /// Read the file. A missing file or a bad value gives the default.
@@ -329,13 +307,14 @@ impl Settings {
                         s.more.push(Key { vk: *vk, mods: mods & 15, seconds: (*seconds).clamp(5, 600) });
                     }
                 }
+                ("buffer_seconds", Some(n)) => s.buffer_seconds = n.min(600),
                 ("record_vk", Some(n)) => s.record_vk = if n > 0xfe { 0 } else { n },
                 ("record_mods", Some(n)) => s.record_mods = n & 15,
                 ("limit_gb", Some(n)) => s.limit_gb = n,
                 ("mic_volume", Some(n)) => s.mic_volume = n.min(200),
                 ("volume", Some(n)) => s.volume = n.min(100),
                 ("sort", Some(n)) => s.sort = n,
-                ("folder", _) if !v.is_empty() => s.folder = PathBuf::from(v),
+                ("folder", _) if !v.is_empty() => s.folder = crate::os::path_of(v),
                 ("name", _) if !file_name(v).is_empty() => s.name = file_name(v),
                 ("column", _) => s.column = flag,
                 ("discord_mb", Some(n)) => s.discord_mb = n.clamp(5, 500),
@@ -375,7 +354,7 @@ impl Settings {
 
     /// Favorite clips: a text file with one path in each line.
     pub fn favorites_path() -> PathBuf {
-        Self::path().with_file_name("openclip-favorites.txt")
+        crate::os::state_file("openclip-favorites.txt")
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -383,7 +362,7 @@ impl Settings {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         let text = format!(
-            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}record_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
+            "clip_seconds={}\r\nfps={}\r\nheight={}\r\nquality={}\r\nhotkey_vk={}\r\nhotkey_mods={}\r\n{}buffer_seconds={}\r\nrecord_vk={}\r\nrecord_mods={}\r\nlimit_gb={}\r\nfolder={}\r\ndesktop_audio={}\r\nmic={}\r\nmic_volume={}\r\npopup={}\r\nsound={}\r\nvolume={}\r\nsort={}\r\nname={}\r\ncolumn={}\r\ndiscord_mb={}\r\nupdates={}\r\nlog={}\r\ntold={}\r\nscreen={}\r\nsound_device={}\r\nmic_device={}\r\ndisk={}\r\ncorner={}\r\ndate={}\r\nfolders={}\r\ndiscord={}\r\n{}",
             self.clip_seconds,
             self.fps,
             self.height,
@@ -391,6 +370,7 @@ impl Settings {
             self.hotkey_vk,
             self.hotkey_mods,
             self.more.iter().map(|k| format!("key={},{},{}\r\n", k.seconds, k.vk, k.mods)).collect::<String>(),
+            self.buffer_seconds,
             self.record_vk,
             self.record_mods,
             self.limit_gb,
@@ -438,6 +418,7 @@ impl Settings {
         // The buffer depends only on the longest clip.
         let same = a.longest() == new.longest();
         a.set_keys(new.keys());
+        a.buffer_seconds = new.buffer_seconds;
         a != *new || !same
     }
 
@@ -456,7 +437,7 @@ impl Settings {
 
     /// The buffer must hold the longest clip.
     pub fn longest(&self) -> u32 {
-        self.keys().iter().map(|k| k.seconds).max().unwrap_or(30)
+        self.keys().iter().map(|k| k.seconds).max().unwrap_or(30).max(self.buffer_seconds)
     }
 
     /// The main key as text.
@@ -468,9 +449,9 @@ impl Settings {
     pub fn keys_text(&self) -> String {
         let k = self.keys();
         if k.len() == 1 {
-            return format!("{} saves the last {}", k[0].name(), crate::ui::length_name(k[0].seconds));
+            return format!("{} saves the last {}", k[0].name(), crate::words::length_name(k[0].seconds));
         }
-        k.iter().take(3).map(|k| format!("{} {}", k.name(), crate::ui::length_short(k.seconds))).collect::<Vec<_>>().join(", ")
+        k.iter().take(3).map(|k| format!("{} {}", k.name(), crate::words::length_short(k.seconds))).collect::<Vec<_>>().join(", ")
     }
 
     /// One more key: a free one, with the next longer length that no key has.
@@ -480,7 +461,7 @@ impl Settings {
             return None;
         }
         let vk = [0x77, 0x78, 0x79, 0x76, 0x75].into_iter().find(|v| !k.iter().any(|x| x.vk == *v))?;
-        let all = crate::ui::LENGTHS.iter().map(|l| l.0);
+        let all = crate::words::LENGTHS.iter().map(|l| l.0);
         let free: Vec<u32> = all.filter(|l| !k.iter().any(|x| x.seconds == *l)).collect();
         let seconds = free.iter().find(|l| **l > self.longest()).or(free.first()).copied()?;
         Some(Key { vk, mods: 0, seconds })
@@ -573,10 +554,14 @@ mod tests {
         let s = Settings::load_from(&p);
         assert!((s.fps, s.quality) == (30, 33) && s.name.starts_with("Caf") && !s.unread);
         write_whole(&p, "a").unwrap();
-        let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 0).read(true).open(&p).unwrap();
-        assert!(Settings::load_from(&p).unread && Settings::load_from(&p).save().is_err());
-        assert!(write_whole(&p, "bb").is_err());
-        drop(held);
+        // Linux has no file that only one program can open.
+        #[cfg(windows)]
+        {
+            let held = std::os::windows::fs::OpenOptionsExt::share_mode(&mut std::fs::File::options(), 0).read(true).open(&p).unwrap();
+            assert!(Settings::load_from(&p).unread && Settings::load_from(&p).save().is_err());
+            assert!(write_whole(&p, "bb").is_err());
+            drop(held);
+        }
         assert_eq!(read_text(&p).unwrap(), "a");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();

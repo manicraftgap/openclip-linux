@@ -1,7 +1,9 @@
 //! The log: what OpenClip does, what goes wrong, and the facts about the PC that explain a fault.
-//! It is the text file `openclip-log.txt` next to the program. Nothing sends it.
+//! It is the text file `openclip-log.txt`: on Windows next to the program, on Linux in `~/.local/state/openclip`.
+//! Nothing sends it.
 //! Only events go in, never a line for each frame. Clip names, folders and the name of the user stay out.
 
+use crate::os::Alone;
 use crate::settings::Settings;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,20 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
-use windows::Win32::System::LibraryLoader::*;
-use windows::Win32::System::Registry::*;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE};
 
 /// A larger file loses its older half.
 const MOST: usize = if cfg!(test) { 1 << 16 } else { 1 << 20 };
-/// Windows counts the RAM like this.
-const GB: f64 = (1u64 << 30) as f64;
 
 /// Off in tests, and until `open` read the settings.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -41,7 +32,7 @@ enum Job {
 }
 
 pub fn path() -> PathBuf {
-    Settings::path().with_file_name("openclip-log.txt")
+    crate::os::state_file("openclip-log.txt")
 }
 
 pub fn is_on() -> bool {
@@ -62,7 +53,7 @@ pub fn open(who: &'static str) {
     set(Settings::load().log);
     // The recorder sets its own ones after this: it also starts again.
     std::panic::set_hook(Box::new(|e| crash(&e.to_string())));
-    unsafe { SetUnhandledExceptionFilter(Some(broken)) };
+    crate::os::catch_crashes();
 }
 
 /// Something happened.
@@ -175,7 +166,7 @@ fn written(q: &SyncSender<Job>, most: Duration, crash: Option<String>) -> bool {
 
 /// The start of a line: the time of the event, and not of the write.
 fn stamp(bad: bool) -> String {
-    let t = unsafe { GetLocalTime() };
+    let t = crate::os::local_time();
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}  {:<8}  {}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
@@ -186,34 +177,6 @@ fn stamp(bad: bool) -> String {
 
 fn line(start: &str, text: &str) -> String {
     format!("{start}{}\r\n", private(text))
-}
-
-/// One process at a time. Otherwise a line of another process is lost while the file gets smaller.
-struct Alone(HANDLE, bool);
-
-impl Alone {
-    fn wait() -> Alone {
-        unsafe {
-            let name = if cfg!(test) { w!("openclip_log_test") } else { w!("openclip_log") };
-            let Ok(m) = CreateMutexW(None, false, name) else { return Alone(HANDLE::default(), false) };
-            // Abandoned: the other process ended in the middle of it. Then it is ours.
-            let got = WaitForSingleObject(m, INFINITE);
-            Alone(m, got == WAIT_OBJECT_0 || got == WAIT_ABANDONED)
-        }
-    }
-}
-
-impl Drop for Alone {
-    fn drop(&mut self) {
-        unsafe {
-            if self.1 {
-                let _ = ReleaseMutex(self.0);
-            }
-            if !self.0.is_invalid() {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
 }
 
 /// An error has no place to go: the folder cannot be written.
@@ -227,7 +190,7 @@ fn append(path: &Path, text: &str, sure: bool) {
     let long = f.metadata().map_or(false, |m| m.len() > MOST as u64);
     drop(f);
     // Not alone: the file gets smaller another time.
-    if long && alone.1 {
+    if long && alone.is_sure() {
         if let Ok(all) = std::fs::read(path) {
             let _ = crate::settings::write_whole(path, &newer(&all));
         }
@@ -258,9 +221,9 @@ fn private(text: &str) -> String {
     let (home, name) = ME.get_or_init(|| {
         // One space, as in the lines.
         let of = |k: &str| std::env::var(k).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-        (of("USERPROFILE"), of("USERNAME"))
+        (of(crate::os::PRIVATE[0]), of(crate::os::PRIVATE[1]))
     });
-    hide(&hide(text, home, "%USERPROFILE%"), name, "<user>")
+    hide(&hide(text, home, crate::os::PRIVATE[2]), name, "<user>")
 }
 
 /// Replaces `what` where it is a whole word. Upper and lower case are the same.
@@ -296,26 +259,6 @@ pub fn crash(text: &str) {
     }
 }
 
-/// A crash outside of our code, for example in the graphics driver: the code, and the file that it happened in.
-pub unsafe fn crash_in(e: *const EXCEPTION_POINTERS) {
-    let Some(r) = e.as_ref().and_then(|e| e.ExceptionRecord.as_ref()) else { return crash("unknown") };
-    let mut m = HMODULE::default();
-    let from = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-    let mut name = [0u16; 512];
-    let n = match GetModuleHandleExW(from, PCWSTR(r.ExceptionAddress as *const u16), &mut m) {
-        Ok(_) => GetModuleFileNameW(m, &mut name) as usize,
-        Err(_) => 0,
-    };
-    let name = String::from_utf16_lossy(&name[..n]);
-    let name = name.rsplit('\\').next().filter(|n| !n.is_empty()).unwrap_or("an unknown place");
-    crash(&format!("{:#010x} in {name} at {:#x}", r.ExceptionCode.0, (r.ExceptionAddress as usize).wrapping_sub(m.0 as usize)));
-}
-
-unsafe extern "system" fn broken(e: *const EXCEPTION_POINTERS) -> i32 {
-    crash_in(e);
-    0 // Windows goes on as without this.
-}
-
 // ---------------------------------------------------------------- the facts
 
 /// The recorder starts, or the user turned the log on: the facts about the PC and the settings.
@@ -327,7 +270,7 @@ pub fn begin(why: &str, s: &Settings) {
     let mut first = format!("OpenClip {}\r\n", crate::update::VERSION);
     let (why, s) = (line(&stamp(false), why), s.clone());
     std::thread::spawn(move || {
-        for l in unsafe { pc() } {
+        for l in crate::os::pc() {
             first.push_str(&format!("  {}\r\n", private(&l)));
         }
         for (k, v) in facts(&s) {
@@ -344,7 +287,7 @@ pub fn begin(why: &str, s: &Settings) {
 fn facts(s: &Settings) -> Vec<(&'static str, String)> {
     let on = |b: bool| if b { "on" } else { "off" }.to_string();
     let own = |t: &str| if t.is_empty() { "automatic" } else { "chosen by the user" };
-    vec![
+    let mut v = vec![
         ("Keys", s.keys().iter().map(|k| format!("{} {} s", k.name(), k.seconds)).collect::<Vec<_>>().join(", ")),
         ("Recording key", s.record().map_or("none".into(), |k| k.name())),
         ("Video", format!("{}, {} fps, quality {}", if s.height == 0 { "size of the screen".into() } else { format!("{} lines", s.height) }, s.fps, s.quality)),
@@ -355,7 +298,13 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
         ("Storage limit", if s.limit_gb == 0 { on(false) } else { format!("{} GB", s.limit_gb) }),
         ("Popup, sound, folders for games", [s.popup, s.sound, s.folders].map(on).join(", ")),
         ("Discord status, updates", [s.discord, s.updates].map(on).join(", ")),
-    ]
+    ];
+    // There the keys belong to the compositor, and nothing talks to Discord or GitHub.
+    if cfg!(target_os = "linux") {
+        v.retain(|f| !["Keys", "Recording key", "Discord status, updates"].contains(&f.0));
+        v.insert(0, ("Clip, replay", format!("{} s, {} s", s.clip_seconds, s.longest())));
+    }
+    v
 }
 
 /// What the user changed in the settings.
@@ -365,57 +314,6 @@ pub fn changes(old: &Settings, new: &Settings) {
             note(format!("Setting changed. {k}: {b} (before: {a})"));
         }
     }
-}
-
-unsafe fn registry(key: PCWSTR, name: PCWSTR) -> Option<String> {
-    let mut b = [0u16; 256];
-    let mut n = std::mem::size_of_val(&b) as u32;
-    let mut kind = REG_VALUE_TYPE::default();
-    RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ | RRF_RT_REG_DWORD, Some(&mut kind), Some(b.as_mut_ptr() as *mut _), Some(&mut n)).ok().ok()?;
-    Some(if kind == REG_DWORD { (b[0] as u32 | (b[1] as u32) << 16).to_string() } else { utf16(&b) })
-}
-
-fn utf16(b: &[u16]) -> String {
-    String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]).trim().to_string()
-}
-
-unsafe fn pc() -> Vec<String> {
-    let mut out = vec![];
-    let win = |n: PCWSTR| registry(w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), n).unwrap_or("?".into());
-    let build = win(w!("CurrentBuild"));
-    // Windows 11 still calls itself "Windows 10" there.
-    let name = if build.parse::<u32>().map_or(false, |b| b >= 22000) { 11 } else { 10 };
-    out.push(format!("Windows {name}, version {}, build {build}.{}", win(w!("DisplayVersion")), win(w!("UBR"))));
-    let cpu = registry(w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), w!("ProcessorNameString"));
-    out.push(format!("Processor: {}, {} threads", cpu.unwrap_or("?".into()), std::thread::available_parallelism().map_or(0, |n| n.get())));
-    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    if GlobalMemoryStatusEx(&mut m).is_ok() {
-        out.push(format!("RAM: {:.1} GB, {:.1} GB free", m.ullTotalPhys as f64 / GB, m.ullAvailPhys as f64 / GB));
-    }
-    let screens = crate::screens::list();
-    let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
-    for a in (0..).map_while(|i| f.EnumAdapters1(i).ok()) {
-        let Ok(d) = a.GetDesc1() else { continue };
-        // The slow card inside of Windows is there on each PC.
-        if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-            continue;
-        }
-        let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).map_or("?".into(), |v| {
-            [48, 32, 16, 0].map(|s| (v >> s & 0xffff).to_string()).join(".")
-        });
-        out.push(format!("Graphics card: {}, driver {driver}, {:.1} GB", utf16(&d.Description), d.DedicatedVideoMemory as f64 / GB));
-        for o in (0..).map_while(|i| a.EnumOutputs(i).ok()) {
-            let Ok(d) = o.GetDesc() else { continue };
-            let name = utf16(&d.DeviceName);
-            let r = d.DesktopCoordinates;
-            let hz = screens.iter().find(|s| s.name == name).map_or("?".into(), |s| s.hz.to_string());
-            let hdr = o.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()).map_or("?", |d| if d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 { "on" } else { "off" });
-            let number = name.trim_start_matches(|c: char| !c.is_ascii_digit());
-            let turned = if d.Rotation.0 > 1 { ", turned" } else { "" };
-            out.push(format!("  Screen {number}: {} x {}, {hz} Hz, HDR {hdr}{turned}", r.right - r.left, r.bottom - r.top));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -569,14 +467,14 @@ mod tests {
     fn settings_have_no_folder() {
         let s = Settings { folder: "D:\\secret".into(), name: "secret {game}".into(), screen: "secret".into(), mic: true, mic_device: "secret".into(), ..Default::default() };
         let t: String = facts(&s).into_iter().map(|f| format!("{}: {}\n", f.0, f.1)).collect();
-        assert!(!t.contains("secret") && t.contains("F8 30 s"), "{t}");
+        assert!(!t.contains("secret") && t.contains(if cfg!(windows) { "F8 30 s" } else { "30 s, 30 s" }), "{t}");
     }
 
     #[test]
     #[ignore]
     fn this_pc() {
         let t = std::time::Instant::now();
-        let l = unsafe { pc() };
+        let l = crate::os::pc();
         println!("{}\n{:.1} ms", l.join("\n"), t.elapsed().as_secs_f64() * 1e3);
     }
 }

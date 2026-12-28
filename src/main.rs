@@ -1,34 +1,92 @@
 //! OpenClip: a replay clipper. It records the screen in the background.
 //! A hotkey saves the last N seconds to an MP4 file.
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod app;
-mod dust;
-mod audio;
-mod capture;
-mod cut;
-mod discord;
-mod encoder;
+// Portable: the same files on each system. What they need from the system comes from `os`, or from the next group.
 mod film;
-mod games;
-mod gfx;
 mod h264;
-mod icons;
 mod log;
-mod media;
-mod motion;
 mod mp4;
+mod os;
 mod recorder;
 mod ring;
-mod screens;
-mod settings;
-mod share;
+mod shape;
 mod sound;
+
+// The same, but the window uses the other half of them. On Linux the window is a program of its own: gui.rs.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod clips;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod cut;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod games;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod lanes;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod settings;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod tidy;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod words;
+
+// One file for each system. Both have the names that the portable files use, and the compiler checks it on each system.
+#[cfg_attr(target_os = "linux", path = "linux/app.rs")]
+mod app;
+#[cfg_attr(target_os = "linux", path = "linux/audio.rs")]
+mod audio;
+#[cfg_attr(target_os = "linux", path = "linux/capture.rs")]
+mod capture;
+#[cfg_attr(target_os = "linux", path = "linux/encoder.rs")]
+mod encoder;
+#[cfg_attr(target_os = "linux", path = "linux/media.rs")]
+mod media;
+#[cfg_attr(target_os = "linux", path = "linux/toast.rs")]
 mod toast;
+#[cfg_attr(target_os = "linux", path = "linux/tray.rs")]
 mod tray;
-mod ui;
+#[cfg_attr(target_os = "linux", path = "linux/update.rs")]
 mod update;
+
+// Only for Linux.
+#[cfg(target_os = "linux")]
+#[path = "linux/av.rs"]
+#[allow(dead_code)] // The window uses the decoders.
+mod av;
+#[cfg(target_os = "linux")]
+#[path = "linux/ask.rs"]
+mod ask;
+#[cfg(target_os = "linux")]
+#[path = "linux/ipc.rs"]
+mod ipc;
+#[cfg(target_os = "linux")]
+#[path = "linux/nv12.rs"]
+mod nv12;
+#[cfg(target_os = "linux")]
+#[path = "linux/portal.rs"]
+mod portal;
+#[cfg(target_os = "linux")]
+#[path = "linux/pw.rs"]
+mod pw;
+
+// The window, and what only the window needs. Not on Linux yet. dust.rs, icons.rs and motion.rs have no Windows code.
+#[cfg(windows)]
+mod discord;
+#[cfg(windows)]
+mod dust;
+#[cfg(windows)]
+mod gfx;
+#[cfg(windows)]
+mod icons;
+#[cfg(windows)]
+mod look;
+#[cfg(windows)]
+mod motion;
+#[cfg(windows)]
+mod screens;
+#[cfg(windows)]
+mod share;
+#[cfg(windows)]
+mod ui;
 
 use encoder::RateControl;
 use std::path::PathBuf;
@@ -85,7 +143,7 @@ fn test_mode(args: &[String]) {
             "--film" => film = true,
             "--screen" => {
                 i += 1;
-                screens = args[i].split(',').map(|n| format!("\\\\.\\DISPLAY{n}")).collect();
+                screens = args[i].split(',').map(|n| if cfg!(windows) { format!("\\\\.\\DISPLAY{n}") } else { n.into() }).collect();
             }
             "--save" => save = num(&mut i),
             "--seconds" => cfg.clip_seconds = num(&mut i),
@@ -156,6 +214,29 @@ pub fn stamp(label: &'static str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn main() {
+    let _ = START.set(std::time::Instant::now());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--test") {
+        STAMPS.store(true, Ordering::Relaxed);
+        return test_mode(&args);
+    }
+    // A question to the recorder that runs. This must be fast: a key waits for it.
+    if let Some(code) = ipc::client(&args) {
+        std::process::exit(code);
+    }
+    app::hold_signals();
+    log::open(if args.iter().any(|a| a == "--tidy") { "storage" } else { "recorder" });
+    if args.iter().any(|a| a == "--tidy") {
+        tidy::run();
+    } else {
+        app::run(args.iter().any(|a| a == "--again"), args.iter().any(|a| a == "--paused"));
+    }
+    log::finish(std::time::Duration::from_secs(1));
+}
+
+#[cfg(windows)]
 fn main() {
     let _ = START.set(std::time::Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();

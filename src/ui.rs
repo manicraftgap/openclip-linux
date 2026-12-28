@@ -9,12 +9,13 @@
 
 use crate::dust::{Dust, Piece};
 use crate::cut::Sound;
-use crate::app::{autostart_is_on, load_icon, set_autostart, wide, Mark, WINDOW_CLASS, UI_CLASS, WM_APP_EVENT, WM_APP_INFO, WM_APP_PAUSE, WM_APP_RELOAD, WM_APP_SAVE, WM_APP_STATUS};
 use crate::gfx::*;
 use crate::media::{self, Binned, Clip, Player};
 use crate::motion::Motion;
 use crate::settings::{self, Settings};
-use crate::{games, icons, screens, toast, tidy, update};
+pub use crate::words::*;
+use crate::os::SYSTEMTIME;
+use crate::{games, icons, screens, tidy, update};
 use std::cell::Cell;
 use std::hash::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -23,28 +24,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{OleFlushClipboard, OleInitialize, OleSetClipboard};
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::WindowsAndMessaging::*;
 
-const WM_PLAYER: u32 = WM_APP + 20;
-const WM_WORKER: u32 = WM_APP + 21;
-const EM_SETSEL: u32 = 0x00b1;
-const EM_GETSEL: u32 = 0x00b0;
-
-pub const LENGTHS: [(u32, &str); 6] = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min")];
+// The window itself, the text field, and the way to the recorder. Each system has its own file with the same names:
+// ui/shell.rs for Windows, linux/shell.rs for Wayland.
+#[cfg_attr(target_os = "linux", path = "linux/shell.rs")]
+mod shell;
+use shell::*;
+#[cfg(windows)]
+pub use shell::{animations, next_frame, open_window, run};
+#[cfg(target_os = "linux")]
+pub use shell::{carry, open_with_desktop, run, tell, url, Win};
 const RATES: [(u32, &str); 3] = [(30, "30"), (60, "60"), (120, "120")];
 /// Orders of the library.
 const SORTS: [(u32, &str); 5] = [(0, "Newest"), (1, "Oldest"), (2, "Longest"), (3, "Largest"), (4, "Name")];
@@ -139,7 +128,7 @@ struct View {
     clip: Option<PathBuf>,
 }
 
-/// The open text field. A hidden field of Windows takes the keys, so copy, undo and all languages work.
+/// The open text field. A field of the system takes the keys, so copy, undo and all languages work.
 /// The window draws the text, so it moves with the rest.
 #[derive(Default)]
 struct Ink {
@@ -171,6 +160,41 @@ enum Field {
     Length(usize),
     /// The name of an own game.
     Game(usize),
+}
+
+/// A part of the window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Area {
+    Inside,
+    /// Here the user can move the window.
+    Title,
+    /// Here the user can change its size. -1 = left or top, 1 = right or bottom.
+    Edge(i32, i32),
+}
+
+/// The form of the mouse pointer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Pointer {
+    Arrow,
+    Text,
+    UpDown,
+    Sides,
+}
+
+/// What the window can ask from the recorder.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Order {
+    /// Save a clip with the usual length.
+    Save,
+    /// Pause, or go on.
+    Pause,
+    /// Start a recording, or stop it.
+    Record,
+    /// Read the settings again.
+    Reload,
+    /// Choose another screen.
+    #[cfg(target_os = "linux")]
+    Screen,
 }
 
 /// In `Act::Hotkey`: the key for recordings. The keys for clips have small numbers.
@@ -295,6 +319,9 @@ enum Act {
     GameGone(usize),
     Folder,
     Browse,
+    /// The dialog of the portal, to choose another screen or window.
+    #[cfg(target_os = "linux")]
+    PickScreen,
 }
 
 #[derive(Clone, PartialEq)]
@@ -427,6 +454,9 @@ enum Done {
     Shared(PathBuf, Option<(PathBuf, bool)>),
     /// The old clip, the new one, and true when it took the place of the old one.
     Cut(PathBuf, Option<PathBuf>, bool),
+    /// The user chose another folder for the clips.
+    #[cfg(target_os = "linux")]
+    Folder(Option<PathBuf>),
     /// The sound devices: desktop sound, microphones.
     Devices([Vec<(String, String)>; 2]),
     /// What is known about a new version.
@@ -436,7 +466,7 @@ enum Done {
 }
 
 struct Ui {
-    hwnd: HWND,
+    hwnd: Win,
     g: Gfx,
     surf: Option<Surface>,
     scale: f32,
@@ -600,7 +630,7 @@ struct Ui {
     stats: HashMap<String, String>,
     stats_time: Instant,
     stats_at: (Instant, HashMap<String, String>),
-    field: Option<(HWND, Field)>,
+    field: Option<(Win, Field)>,
     ink: Ink,
 
     clips: Vec<Clip>,
@@ -642,7 +672,7 @@ struct Ui {
     sound_at: R,
     drag_pos: Option<f64>,
     /// The window place before full screen.
-    full: Option<(WINDOWPLACEMENT, RECT, i32)>,
+    full: Option<Place>,
     moved: Instant,
     /// Volume before mute.
     loud: u32,
@@ -658,37 +688,7 @@ struct Ui {
     done: Receiver<Done>,
 }
 
-/// The last answer of the recorder. It arrives while the window waits for it.
-static ANSWER: Mutex<String> = Mutex::new(String::new());
-
 static mut UI: *mut Ui = std::ptr::null_mut();
-
-/// "0:30" or "1:02:05"
-pub fn clock(s: f64) -> String {
-    let t = s.round() as u64;
-    if t >= 3600 {
-        format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
-    } else {
-        format!("{}:{:02}", t / 60, t % 60)
-    }
-}
-
-pub fn length_name(seconds: u32) -> String {
-    match seconds {
-        60 => "minute".into(),
-        s if s >= 60 && s % 60 == 0 => format!("{} minutes", s / 60),
-        s if s > 60 => format!("{}:{:02} minutes", s / 60, s % 60),
-        s => format!("{s} seconds"),
-    }
-}
-
-pub fn length_short(seconds: u32) -> String {
-    match (seconds / 60, seconds % 60) {
-        (0, s) => format!("{s} s"),
-        (m, 0) => format!("{m} min"),
-        (m, s) => format!("{m}:{s:02}"),
-    }
-}
 
 /// For more than one: "1 clip", "2 clips".
 fn clips_name(n: usize) -> String {
@@ -702,17 +702,6 @@ fn size_name(b: u64) -> String {
     } else {
         format!("{:.0} MB", mb.max(1.0))
     }
-}
-
-fn local(t: SystemTime) -> SYSTEMTIME {
-    let ns = t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100) as u64 + 116_444_736_000_000_000;
-    let ft = FILETIME { dwLowDateTime: ns as u32, dwHighDateTime: (ns >> 32) as u32 };
-    let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    unsafe {
-        let _ = FileTimeToSystemTime(&ft, &mut utc);
-        let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc);
-    }
-    loc
 }
 
 fn day_name(t: SystemTime) -> String {
@@ -787,40 +776,10 @@ fn keep_known<'a>(new: &'a mut [Clip], old: &[Clip]) -> Vec<&'a mut Clip> {
     other
 }
 
-pub fn open_window(args: &[String]) {
-    if let Ok(exe) = crate::app::exe() {
-        let _ = std::process::Command::new(exe).args(args).spawn();
-    }
-}
-
-/// False when animations are off in Windows. Then nothing moves here too.
-pub fn animations() -> bool {
-    let mut on = BOOL(1);
-    unsafe {
-        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    }
-    on.as_bool()
-}
-
-/// Wait for the next picture of the screen.
-pub unsafe fn next_frame() {
-    if DwmFlush().is_err() {
-        std::thread::sleep(std::time::Duration::from_millis(8));
-    }
-}
-
-unsafe fn tray_window() -> Option<HWND> {
-    #[cfg(test)]
-    if let Some(h) = tests::FAKE.with(|f| f.get()) {
-        return Some(HWND(h as *mut _));
-    }
-    FindWindowW(WINDOW_CLASS, w!("OpenClip")).ok().filter(|h| !h.is_invalid())
-}
-
 /// Thumbnails. Several of these run at the same time.
 fn thumbs(queue: Arc<Queue>, done: Sender<Done>, hwnd: isize) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        start_thread();
         loop {
             let p = {
                 let mut l = queue.list.lock().unwrap();
@@ -835,9 +794,7 @@ fn thumbs(queue: Arc<Queue>, done: Sender<Done>, hwnd: isize) {
             if done.send(Done::Thumb(p, i, l)).is_err() {
                 return;
             }
-            if hwnd != 0 {
-                let _ = PostMessageW(HWND(hwnd as *mut _), WM_WORKER, WPARAM(0), LPARAM(0));
-            }
+            tell_window(hwnd);
         }
     }
 }
@@ -845,11 +802,11 @@ fn thumbs(queue: Arc<Queue>, done: Sender<Done>, hwnd: isize) {
 /// Timeline pictures and cuts are made here, so the window never waits.
 fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<AtomicU64>) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        start_thread();
         let tell = |d: Done| {
             let ok = done.send(d).is_ok();
-            if ok && hwnd != 0 {
-                let _ = PostMessageW(HWND(hwnd as *mut _), WM_WORKER, WPARAM(0), LPARAM(0));
+            if ok {
+                tell_window(hwnd);
             }
             ok
         };
@@ -922,10 +879,10 @@ fn fit(area: R, img: Option<&Img>) -> R {
 }
 
 impl Ui {
-    unsafe fn new(hwnd: HWND, s: Settings) -> windows::core::Result<Ui> {
+    unsafe fn new(hwnd: Win, s: Settings) -> crate::os::Result<Ui> {
         let (jt, jr) = channel();
         let (dt, dr) = channel();
-        let h = hwnd.0 as isize;
+        let h = id(hwnd);
         let wanted = Arc::new(AtomicU64::new(0));
         let (st, sr) = channel();
         let (dt2, w1, w2) = (dt.clone(), wanted.clone(), wanted.clone());
@@ -1142,8 +1099,8 @@ impl Ui {
         self.scroll = (v * self.scale).round() / self.scale;
         // The new view comes in while the old picture fades.
         let k = self.mo.to(("turn", self.turn), 0.0, 1.0, TURN);
-        #[cfg(test)]
-        tests::FRAMES.with(|f| f.borrow_mut().push((Instant::now(), k)));
+        #[cfg(all(test, windows))]
+        live::FRAMES.with(|f| f.borrow_mut().push((Instant::now(), k)));
         if k >= 1.0 {
             c.drop_old();
         }
@@ -1217,7 +1174,7 @@ impl Ui {
             }
         }
         // A thin line around the whole window, like the one below the title bar. At the edges of the screen it is not necessary.
-        if self.hwnd.is_invalid() || !IsZoomed(self.hwnd).as_bool() {
+        if !is_max(self.hwnd) {
             c.ring(all.grow(-0.5), 0.0, wa(0.16), 1.0);
         }
         self.send_wants();
@@ -1325,7 +1282,7 @@ impl Ui {
         let left = self.views(c, y);
 
         // Windows' own signs for minimize, maximize and close.
-        let max = !self.hwnd.is_invalid() && IsZoomed(self.hwnd).as_bool();
+        let max = is_max(self.hwnd);
         for (i, (g, a)) in [('\u{e8bb}', Act::Close), (if max { '\u{e923}' } else { '\u{e922}' }, Act::Max), ('\u{e921}', Act::Min)].into_iter().enumerate() {
             let b = r(self.w - 46.0 * (i + 1) as f32, 0.0, 46.0, BAR);
             let k = self.lit(b, &a).min(1.0);
@@ -1579,14 +1536,14 @@ impl Ui {
 
     /// The balls turn only while the user works with this window. In a game it must cost nothing.
     unsafe fn spins(&self) -> bool {
-        self.pill_now.speed() > 0.0 && !self.mo.still && self.full.is_none() && GetForegroundWindow() == self.hwnd
+        self.pill_now.speed() > 0.0 && !self.mo.still && self.full.is_none() && is_front(self.hwnd)
     }
 
     /// Only the sign: a small part of the window, so this is much less work than a complete picture.
     unsafe fn spin_step(&mut self) {
         if !self.spins() {
             self.spin_on = false;
-            let _ = KillTimer(self.hwnd, 3);
+            no_timer(self.hwnd, 3);
             return;
         }
         if self.mo.busy || self.confirm_was.is_some() {
@@ -1603,7 +1560,7 @@ impl Ui {
         }
         let Some(s) = self.surf.take() else { return };
         let g = &*(&self.g as *const Gfx);
-        s.rt.BeginDraw();
+        s.begin();
         let c = s.canvas(g);
         let b = self.pill_box.0;
         c.fill(b, 0.0, self.pill_box.1);
@@ -1612,7 +1569,8 @@ impl Ui {
             c.fill(r(x, b.y, b.right() - x, b.h), 0.0, self.pill_edge.1);
         }
         self.draw_sign(&c);
-        if s.rt.EndDraw(None, None).is_ok() {
+        if s.end() {
+            present(self.hwnd, &s, Some(b));
             self.surf = Some(s);
         } else {
             self.redraw();
@@ -1937,7 +1895,7 @@ impl Ui {
                 let t = if self.state == 0 {
                     "Press Start to record".to_string()
                 } else {
-                    self.s.keys_text()
+                    how_to_save(&self.s)
                 };
                 self.empty(c, p, icons::MOVIE, "No clips", &t);
             } else {
@@ -2081,14 +2039,14 @@ impl Ui {
             let (big, small) = match list.as_slice() {
                 l if self.forever.is_some() => {
                     let n = l.len();
-                    (if n == 1 { "Delete this clip for ever?".into() } else { format!("Delete {n} clips for ever?") }, (if n == 1 { "It does not fit in the recycle bin" } else { "They do not fit in the recycle bin" }).to_string())
+                    (if n == 1 { "Delete this clip for ever?".into() } else { format!("Delete {n} clips for ever?") }, format!("{} not fit in the {TRASH}", if n == 1 { "It does" } else { "They do" }))
                 }
                 l if self.limit_ask.is_some() => {
                     let gb = self.limit_ask.unwrap_or(0);
-                    (if l.len() == 1 { "Delete the oldest clip?".into() } else { format!("Delete the {} oldest clips?", l.len()) }, format!("More than {gb} GB. They go to the recycle bin"))
+                    (if l.len() == 1 { "Delete the oldest clip?".into() } else { format!("Delete the {} oldest clips?", l.len()) }, format!("More than {gb} GB. They go to the {TRASH}"))
                 }
                 [p] => ("Delete this clip?".to_string(), self.clips.iter().find(|x| x.path == *p).map_or(String::new(), title)),
-                l => (format!("Delete {} clips?", l.len()), "They go to the recycle bin".to_string()),
+                l => (format!("Delete {} clips?", l.len()), format!("They go to the {TRASH}")),
             };
             c.text(&big, r(b.x + 22.0, b.y + 20.0, b.w - 44.0, 26.0), 16.0, true, Al::L, TEXT);
             c.text(&small, r(b.x + 22.0, b.y + 48.0, b.w - 44.0, 22.0), 13.0, false, Al::L, SUB);
@@ -2219,6 +2177,7 @@ impl Ui {
                     key("Edit", icons::SCISSORS, Act::Edit(p.clone()), "E"),
                     key("Rename", icons::PENCIL, Act::Rename(p.clone()), "R"),
                     key("Copy", icons::COPY, Act::Copy(p.clone()), "C"),
+                    #[cfg(windows)]
                     key("Copy for Discord", icons::BRAND_DISCORD, Act::Discord(p.clone()), "P"),
                     key("Show in folder", icons::FOLDER, Act::Show(p.clone()), "O"),
                     key("Delete", icons::TRASH, Act::Delete(p.clone()), "D"),
@@ -2230,7 +2189,7 @@ impl Ui {
             }
             Menu::Devices(mic) => {
                 let (want, list) = if *mic { (&self.s.mic_device, 1) } else { (&self.s.sound_device, 0) };
-                let mut v = vec![item("Same as Windows", "", Act::Device(*mic, String::new()), want.is_empty())];
+                let mut v = vec![item(AUTO_DEVICE, "", Act::Device(*mic, String::new()), want.is_empty())];
                 // As many as fit in the smallest window.
                 v.extend(self.devices.iter().flat_map(|d| &d[list]).take(16).map(|(id, name)| item(name, "", Act::Device(*mic, id.clone()), id == want)));
                 (DEVICE_W, v)
@@ -2496,7 +2455,7 @@ impl Ui {
     unsafe fn video(&mut self, c: &Canvas, area: R, rad: f32) -> R {
         let mut now = self.player.as_ref().and_then(|p| p.frame.as_ref());
         // The first picture of a clip goes to the graphics card in small steps. Until then the last picture stays, if there is one.
-        if let (Some(i), true) = (now, self.loaded_nr != self.open_nr && !self.hwnd.is_invalid()) {
+        if let (Some(i), true) = (now, self.loaded_nr != self.open_nr && self.hwnd != NO_WIN) {
             if c.load("video", i, Some(3.0)) {
                 self.loaded_nr = self.open_nr;
             } else {
@@ -3013,7 +2972,7 @@ impl Ui {
                 } else {
                     c.text(name, r(line.x, line.y - 0.5, line.w, line.h), 13.0, false, Al::L, TEXT);
                 }
-                let file = exe.rsplit('\\').next().unwrap_or("");
+                let file = exe.rsplit(std::path::MAIN_SEPARATOR).next().unwrap_or("");
                 c.text(file, r(b.right() + 10.0, y - 0.5, cross.x - 6.0 - b.right() - 10.0, q.h), 13.0, false, Al::R, SUB);
             });
         }
@@ -3154,8 +3113,8 @@ impl Ui {
         self.device_at[mic as usize] = b;
         let want = if mic { &self.s.mic_device } else { &self.s.sound_device };
         let name = match &self.devices {
-            _ if want.is_empty() => "Same as Windows".to_string(),
-            Some(d) => d[mic as usize].iter().find(|d| d.0 == *want).map_or("Not connected, same as Windows".into(), |d| d.1.clone()),
+            _ if want.is_empty() => AUTO_DEVICE.to_string(),
+            Some(d) => d[mic as usize].iter().find(|d| d.0 == *want).map_or(GONE_DEVICE.into(), |d| d.1.clone()),
             None => String::new(),
         };
         let k = self.lit(b, &Act::DeviceMenu(mic));
@@ -3309,6 +3268,19 @@ impl Ui {
         let sound = self.mo.on("devsound", s.desktop_audio, 36.0);
         let mic = self.mo.on("devmic", s.mic, 36.0);
         let spot = self.mo.on("popupspot", s.popup, 36.0);
+        // Only what does something on Linux: Hyprland has the keys, the portal has the screens, the program for notifications has
+        // the place of the popups, and the package manager has the updates.
+        #[cfg(target_os = "linux")]
+        let groups: [(usize, &str, &[(&'static str, &str)]); 7] = [
+            (0, "Replay", &[(icons::MOVIE, "Clip length")]),
+            (0, "Screen", &[(icons::DEVICE_DESKTOP, "Recorded screen")]),
+            (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
+            (0, "After a save", &[(icons::BELL, "Popup"), (icons::MUSIC, "Sound")]),
+            (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
+            (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
+            (1, "Program", &[(icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
+        ];
+        #[cfg(windows)]
         let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [
             (0, "Clip lengths", &[(icons::KEYBOARD, "Keys")]),
             (0, "Recording", &[(icons::KEYBOARD, "Start and stop")]),
@@ -3415,6 +3387,17 @@ impl Ui {
                 c.text(name, r(x + 46.0, ry - 0.5, 160.0, ROW), 13.5, false, Al::L, TEXT);
                 let (right, cy) = (x + w - 12.0, ry + 10.0);
                 match *name {
+                    "Clip length" => self.length_box(c, right, cy, (0, self.key_ids[0]), s.clip_seconds, w - 150.0),
+                    #[cfg(target_os = "linux")]
+                    "Recorded screen" => {
+                        let bw = c.g.text_width("Choose", 13.0, true) + 28.0;
+                        let b = r(right - bw, cy, bw, 32.0);
+                        self.button(c, b, None, "Choose", Act::PickScreen, false);
+                        let t = self.stats.get("screen").cloned().unwrap_or_default();
+                        c.text(&t, r(x + 170.0, ry - 0.5, b.x - 12.0 - x - 170.0, ROW), 13.0, false, Al::R, SUB);
+                    }
+                    #[cfg(target_os = "linux")]
+                    "Version" => c.text(update::VERSION, r(x + 130.0, ry - 0.5, right - x - 130.0, ROW), 13.0, false, Al::R, SUB),
                     "Start and stop" => {
                         let (wait, key) = (self.capture_key == Some(RECORD_KEY), s.record());
                         // The cross takes the key away. Then the row has no cross.
@@ -3513,6 +3496,7 @@ impl Ui {
                         let bw = c.g.text_width("Open folder", 13.0, true) + 28.0;
                         self.button(c, r(right - 56.0 - bw, cy, bw, 32.0), None, "Open folder", Act::LogFolder, false);
                     }
+                    #[cfg(windows)]
                     "Version" => {
                         use update::State::*;
                         let now = update::VERSION;
@@ -3534,7 +3518,7 @@ impl Ui {
                         let b = r(right - bw, cy, bw, 32.0);
                         self.button(c, b, None, "Change", Act::Browse, false);
                         let short = s.folder.components().rev().take(2).collect::<Vec<_>>();
-                        let t = short.iter().rev().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("\\");
+                        let t = short.iter().rev().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR);
                         let tw = (c.g.text_width(&t, 13.0, false) + 20.0).min(w - 330.0);
                         let q = r(b.x - 8.0 - tw, cy, tw, 32.0);
                         let k = self.lit(q, &Act::Folder);
@@ -3555,47 +3539,7 @@ impl Ui {
 
 impl Ui {
     fn redraw(&self) {
-        unsafe {
-            let _ = InvalidateRect(self.hwnd, None, false);
-        }
-    }
-
-    unsafe fn paint(&mut self) {
-        let mut rc = RECT::default();
-        let _ = GetClientRect(self.hwnd, &mut rc);
-        let (pw, ph) = ((rc.right).max(1) as u32, (rc.bottom).max(1) as u32);
-        (self.w, self.h) = (pw as f32 / self.scale, ph as f32 / self.scale);
-        let s = match self.surf.take() {
-            Some(s) => {
-                if let Some(h) = &s.hwnd_rt {
-                    let now = h.GetPixelSize();
-                    if (now.width, now.height) != (pw, ph) {
-                        let _ = h.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: pw, height: ph });
-                    }
-                }
-                s
-            }
-            None => match Surface::for_window(&self.g, self.hwnd, pw, ph, self.scale * 96.0) {
-                Ok(s) => s,
-                Err(_) => return,
-            },
-        };
-        let g = &*(&self.g as *const Gfx);
-        s.rt.BeginDraw();
-        self.draw(&s.canvas(g));
-        // After a graphics driver reset, the next paint makes a new surface.
-        if s.rt.EndDraw(None, None).is_ok() {
-            self.surf = Some(s);
-        } else {
-            self.redraw();
-        }
-        if self.mo.busy {
-            self.animate();
-        }
-        if !self.spin_on && self.spins() {
-            self.spin_on = true;
-            SetTimer(self.hwnd, 3, 33, None);
-        }
+        dirty(self.hwnd);
     }
 
     fn clamp_scroll(&mut self) {
@@ -3617,7 +3561,7 @@ impl Ui {
     /// The fast timer runs only while something moves.
     unsafe fn animate(&self) {
         if !self.ticking.replace(true) {
-            SetTimer(self.hwnd, 2, 15, None);
+            timer(self.hwnd, 2, 15);
         }
     }
 
@@ -3641,7 +3585,7 @@ impl Ui {
             }
         }
         if !busy {
-            let _ = KillTimer(self.hwnd, 2);
+            no_timer(self.hwnd, 2);
             self.ticking.set(false);
         }
         self.redraw();
@@ -3764,51 +3708,6 @@ impl Ui {
         self.animate();
     }
 
-    /// The window without borders over the whole screen, and back.
-    /// Only the size changes, in one step. The view, the player and all places stay as they are.
-    unsafe fn full_screen(&mut self) {
-        let corner = |h: HWND| {
-            let mut p = POINT::default();
-            let _ = ClientToScreen(h, &mut p);
-            (p.x as f32, p.y as f32)
-        };
-        let (from, was) = (self.video_at, corner(self.hwnd));
-        // Windows must not add its own movement.
-        let quick = |on: bool| {
-            let v = BOOL(on as i32);
-            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as *const _, 4);
-        };
-        let how = SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOCOPYBITS;
-        quick(true);
-        self.calm = true;
-        if let Some((old, q, style)) = self.full.take() {
-            SetWindowLongW(self.hwnd, GWL_STYLE, style);
-            if old.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
-                let _ = SetWindowPlacement(self.hwnd, &old);
-            }
-            let _ = SetWindowPos(self.hwnd, None, q.left, q.top, q.right - q.left, q.bottom - q.top, how | SWP_NOZORDER);
-        } else {
-            let mut old = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let mut now = RECT::default();
-            if GetWindowPlacement(self.hwnd, &mut old).is_err() || GetWindowRect(self.hwnd, &mut now).is_err() || !GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
-                return quick(false);
-            }
-            let style = GetWindowLongW(self.hwnd, GWL_STYLE);
-            self.full = Some((old, now, style));
-            self.moved = Instant::now();
-            SetWindowLongW(self.hwnd, GWL_STYLE, style & !((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as i32));
-            let q = m.rcMonitor;
-            let _ = SetWindowPos(self.hwnd, HWND_TOP, q.left, q.top, q.right - q.left, q.bottom - q.top, how);
-        }
-        quick(false);
-        let now = corner(self.hwnd);
-        self.grow = Some((r(from.x + (was.0 - now.0) / self.scale, from.y + (was.1 - now.1) / self.scale, from.w, from.h), Instant::now()));
-        // The new picture comes at once. Else Windows shows the old one in the wrong size.
-        self.redraw();
-        let _ = UpdateWindow(self.hwnd);
-    }
-
     /// The clip before or after this one, in the order of the library.
     unsafe fn neighbour(&mut self, d: isize) {
         let list = self.found();
@@ -3860,7 +3759,7 @@ impl Ui {
         let Some(p) = &mut self.player else { return };
         if p.broken() {
             self.player = None;
-            return self.fail("Windows cannot play this file");
+            return self.fail(CANNOT_PLAY);
         }
         if !p.ready() {
             return;
@@ -3917,6 +3816,10 @@ impl Ui {
                     }
                 }
                 Done::Devices(d) => self.devices = Some(d),
+                #[cfg(target_os = "linux")]
+                Done::Folder(Some(folder)) => self.apply(Settings { folder, ..self.s.clone() }),
+                #[cfg(target_os = "linux")]
+                Done::Folder(None) => self.fail("No dialog for files: install xdg-desktop-portal-gtk"),
                 // While a version comes, an older question has no meaning.
                 Done::Update(u) => {
                     if !matches!((&self.update, &u), (update::State::Loading(..), n) if !matches!(n, update::State::Loading(..))) {
@@ -3944,7 +3847,7 @@ impl Ui {
                     self.sharing = None;
                     // Tests do not touch the clipboard of the user.
                     let lost = new.as_ref().map_or(false, |x| x.1);
-                    let ok = new.map_or(false, |(p, _)| cfg!(test) || media::data_object(&p).and_then(|d| OleSetClipboard(&d)).and_then(|_| OleFlushClipboard()).is_ok());
+                    let ok = new.map_or(false, |(p, _)| cfg!(test) || copy_file(&p));
                     if ok {
                         // The icon in the editor shows it. Everywhere else a message does.
                         if lost {
@@ -4015,9 +3918,9 @@ impl Ui {
         }
         if self.closing && (failed || show) {
             // The user must see that.
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            appear(self.hwnd);
         } else if self.closing && !self.busy() {
-            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            close(self.hwnd);
         }
         self.new_version();
         self.redraw();
@@ -4026,7 +3929,7 @@ impl Ui {
     /// The new version starts, but not in the middle of a clip or a recording that the user began after the click.
     unsafe fn new_version(&self) {
         if self.restart && !self.busy() && self.asked_save.is_none() && self.film.is_none() {
-            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            close(self.hwnd);
         }
     }
 
@@ -4046,18 +3949,18 @@ impl Ui {
     /// While a recording goes on: one picture for each second, exactly when the time in the button changes.
     unsafe fn next_second(&self) {
         if let Some(ms) = self.film_now() {
-            SetTimer(self.hwnd, 5, 1005 - ms % 1000, None);
+            timer(self.hwnd, 5, 1005 - ms % 1000);
         } else {
-            let _ = KillTimer(self.hwnd, 5);
+            no_timer(self.hwnd, 5);
         }
     }
 
     unsafe fn refresh(&mut self) {
-        let state = tray_window().map_or(0, |t| SendMessageW(t, WM_APP_STATUS, WPARAM(0), LPARAM(0)).0);
+        let state = rec_state();
         // What the button must also tell.
-        let ask = |n: usize| tray_window().map_or(0, |t| SendMessageW(t, WM_APP_INFO, WPARAM(n), LPARAM(0)).0);
+        let ask = |n: usize| rec_info(n);
         let mut values = false;
-        if matches!(self.view.page, Page::Settings | Page::Values) && IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
+        if matches!(self.view.page, Page::Settings | Page::Values) && is_visible(self.hwnd) {
             let was = self.stats.get("screen").cloned();
             self.ask_values();
             values = self.view.page == Page::Values || was.as_ref() != self.stats.get("screen");
@@ -4119,7 +4022,7 @@ impl Ui {
         }
     }
 
-    /// The recorder tells what it does. The numbers are at `WM_APP_EVENT`.
+    /// The recorder tells what it does. The numbers are at `WM_APP_EVENT` in app.rs.
     unsafe fn recorder_event(&mut self, what: usize) {
         match what {
             4 => {
@@ -4164,16 +4067,14 @@ impl Ui {
             self.game.clear();
             self.rescan();
         }
-        if let Some(t) = tray_window() {
-            let _ = PostMessageW(t, WM_APP_RELOAD, WPARAM(0), LPARAM(0));
-        }
+        rec_order(Order::Reload);
     }
 
     /// The lists come from a thread: some sound drivers need a moment.
     unsafe fn look_at_devices(&mut self) {
         self.screens = screens::list();
         self.in_thread(|tell| {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            start_thread();
             tell(Done::Devices([crate::audio::devices(false), crate::audio::devices(true)]))
         });
     }
@@ -4186,74 +4087,32 @@ impl Ui {
 
     /// Ask the recorder for its values.
     unsafe fn ask_values(&mut self) {
-        ANSWER.lock().unwrap().clear();
-        if let Some(t) = tray_window() {
-            SendMessageW(t, WM_APP_INFO, WPARAM(4), LPARAM(self.hwnd.0 as isize));
-        }
-        let new: HashMap<String, String> = ANSWER.lock().unwrap().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
+        let new: HashMap<String, String> = rec_values(self.hwnd).lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
         let was = std::mem::replace(&mut self.stats, new);
         self.stats_at = (std::mem::replace(&mut self.stats_time, Instant::now()), was);
-    }
-
-    unsafe fn browse(&mut self) {
-        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
-        let _ = dialog.SetOptions(FOS_PICKFOLDERS);
-        if dialog.Show(self.hwnd).is_err() {
-            return; // cancelled
-        }
-        let Ok(p) = dialog.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
-        let path = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        if !path.is_empty() {
-            let mut n = self.s.clone();
-            n.folder = path.into();
-            self.apply(n);
-        }
-    }
-
-    /// Ask for the program file of a game.
-    unsafe fn browse_game(&mut self) {
-        let Ok(dialog) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
-        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Programs"), pszSpec: w!("*.exe") }]);
-        if dialog.Show(self.hwnd).is_err() {
-            return; // cancelled
-        }
-        let Ok(p) = dialog.GetResult().and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH)) else { return };
-        let path = p.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(p.0 as *const _));
-        if path.to_lowercase().ends_with(".exe") {
-            let name = games::name_of(&path, &games::known_path());
-            self.act(Act::GameAdd(path, name));
-        }
     }
 
     /// Open the text field, see `Ink`. All of the text is selected.
     unsafe fn open_field(&mut self, f: Field, text: &str) {
         self.close_field(false);
-        let t = wide(text);
         let k = |v: f32| (v * self.scale).round() as i32;
-        // Windows shows its list of words for some languages at this field.
+        // The system shows its list of words for some languages at this field.
         let (x, y) = (k(self.mouse.0.max(0.0)), k(self.mouse.1.max(0.0)));
-        let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0080); // ES_AUTOHSCROLL
-        let Ok(e) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), PCWSTR(t.as_ptr()), style, x, y, k(200.0), k(20.0), self.hwnd, HMENU(1 as *mut _), None, None) else { return };
-        // It has no visible area: the window draws the text.
-        SetWindowRgn(e, CreateRectRgn(0, 0, 0, 0), false);
-        SendMessageW(e, 0x00c5, WPARAM(if matches!(f, Field::Length(_)) { 8 } else { 200 }), LPARAM(0)); // EM_SETLIMITTEXT
+        let Some(e) = edit_open(self.hwnd, text, if matches!(f, Field::Length(_)) { 8 } else { 200 }, (x, y, k(200.0), k(20.0))) else { return };
         self.ink = Ink { seconds: self.ink.seconds, ..Default::default() };
         self.field = Some((e, f));
-        self.select(0, t.len() as u32 - 1);
-        let blink = GetCaretBlinkTime();
-        if blink != 0 && blink != u32::MAX {
-            SetTimer(self.hwnd, 4, blink, None);
+        self.select(0, text.encode_utf16().count() as u32);
+        if let Some(blink) = blink_time() {
+            timer(self.hwnd, 4, blink);
         }
-        let _ = SetFocus(e);
+        focus(e);
         self.redraw();
     }
 
     /// Select from one letter to another. The caret is at `to`.
     unsafe fn select(&mut self, from: u32, to: u32) {
         let Some((e, _)) = self.field else { return };
-        SendMessageW(e, EM_SETSEL, WPARAM(from as usize), LPARAM(to as isize));
+        edit_select(e, from, to);
         self.read_field();
         self.ink.caret = to.min(self.ink.text.len() as u32);
     }
@@ -4272,18 +4131,17 @@ impl Ui {
         (a as u32, b as u32)
     }
 
-    /// Take the text and the selection from the field of Windows.
+    /// Take the text and the selection from the field of the system.
     unsafe fn read_field(&mut self) {
         let Some((e, f)) = self.field else { return };
-        let text: Vec<u16> = self.field_text(e).encode_utf16().collect();
-        let mut s = (0u32, 0u32);
-        SendMessageW(e, EM_GETSEL, WPARAM(&mut s.0 as *mut u32 as usize), LPARAM(&mut s.1 as *mut u32 as isize));
+        let text: Vec<u16> = edit_text(e).encode_utf16().collect();
+        let mut s = edit_selection(e);
         let n = text.len() as u32;
         s = (s.0.min(n), s.1.min(n));
         if text == self.ink.text && s == self.ink.sel {
             return;
         }
-        // Windows does not tell which end moves. It is the one that is new.
+        // The field does not tell which end moves. It is the one that is new.
         self.ink.caret = if s.0 != self.ink.sel.0 && s.1 == self.ink.sel.1 { s.0 } else { s.1 };
         if text != self.ink.text {
             self.ink.caret = s.1;
@@ -4292,10 +4150,9 @@ impl Ui {
             }
         }
         (self.ink.text, self.ink.sel, self.ink.off) = (text, s, false);
-        let blink = GetCaretBlinkTime();
-        if blink != 0 && blink != u32::MAX {
+        if let Some(blink) = blink_time() {
             // The caret stays on while the user types.
-            SetTimer(self.hwnd, 4, blink, None);
+            timer(self.hwnd, 4, blink);
         }
         self.redraw();
     }
@@ -4306,23 +4163,17 @@ impl Ui {
         if v == self.ink.seconds {
             return;
         }
-        let t = wide(&length_short(v));
-        let _ = SetWindowTextW(e, PCWSTR(t.as_ptr()));
-        self.select(0, t.len() as u32 - 1);
+        let t = length_short(v);
+        edit_set(e, &t);
+        self.select(0, t.encode_utf16().count() as u32);
         self.ink.seconds = v;
-    }
-
-    unsafe fn field_text(&self, e: HWND) -> String {
-        let mut b = [0u16; 260];
-        let n = GetWindowTextW(e, &mut b);
-        String::from_utf16_lossy(&b[..n as usize])
     }
 
     unsafe fn close_field(&mut self, keep: bool) {
         let Some((e, f)) = self.field.take() else { return };
-        let t = self.field_text(e);
-        let _ = KillTimer(self.hwnd, 4);
-        let _ = DestroyWindow(e);
+        let t = edit_text(e);
+        no_timer(self.hwnd, 4);
+        edit_close(e);
         self.ink.from = None;
         match f {
             Field::Search if !keep && self.view.page == Page::Library => {}
@@ -4490,18 +4341,22 @@ impl Ui {
     }
 
     fn in_thread(&self, f: impl FnOnce(&dyn Fn(Done)) + Send + 'static) {
-        let (done, h) = (self.tell.clone(), self.hwnd.0 as isize);
+        let (done, h) = (self.tell.clone(), id(self.hwnd));
         std::thread::spawn(move || {
             f(&|d| {
                 let _ = done.send(d);
-                unsafe {
-                    let _ = PostMessageW(HWND(h as *mut _), WM_WORKER, WPARAM(0), LPARAM(0));
-                }
+                tell_window(h);
             })
         });
     }
 
     unsafe fn act(&mut self, a: Act) {
+        // What this system does not have yet.
+        if let Some(t) = not_yet(&a) {
+            self.menu = None;
+            self.fail(t);
+            return self.redraw();
+        }
         // The menu with the sounds stays open: the user can change more than one.
         if !matches!(a, Act::PartOff(_) | Act::PartLevel(_)) {
             self.menu = None;
@@ -4511,9 +4366,9 @@ impl Ui {
         }
         let mut n = self.s.clone();
         match a {
-            Act::Min => drop(ShowWindow(self.hwnd, SW_MINIMIZE)),
-            Act::Max => drop(ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE })),
-            Act::Close => drop(PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0))),
+            Act::Min => minimize(self.hwnd),
+            Act::Max => maximize(self.hwnd, !is_max(self.hwnd)),
+            Act::Close => close(self.hwnd),
             Act::Back => {
                 if let Some(v) = self.back.pop() {
                     self.forward.push(self.view.clone());
@@ -4545,28 +4400,18 @@ impl Ui {
                 self.go(View { page: Page::Settings, clip: None });
                 self.focus = Some(Act::Hotkey(self.bad_key().unwrap_or(0)));
             }
-            Act::Save => match tray_window() {
-                Some(t) if self.state == 4 => drop(PostMessageW(t, WM_APP_PAUSE, WPARAM(0), LPARAM(0))),
-                Some(t) => {
-                    self.asked_save = Some(Instant::now());
-                    let _ = PostMessageW(t, WM_APP_SAVE, WPARAM(0), LPARAM(0));
-                }
-                None => open_window(&[]),
-            },
-            Act::Record => {
-                if let Some(t) = tray_window() {
-                    let _ = PostMessageW(t, crate::app::WM_APP_COMMAND, WPARAM(crate::app::CMD_RECORD), LPARAM(0));
-                }
+            Act::Save if !rec_runs() => open_window(&[]),
+            Act::Save if self.state == 4 => rec_order(Order::Pause),
+            Act::Save => {
+                self.asked_save = Some(Instant::now());
+                rec_order(Order::Save);
             }
+            Act::Record => rec_order(Order::Record),
             Act::RecordKeyGone => {
                 self.capture_key = None;
                 n.record_vk = 0;
             }
-            Act::Pause => {
-                if let Some(t) = tray_window() {
-                    let _ = PostMessageW(t, WM_APP_PAUSE, WPARAM(0), LPARAM(0));
-                }
-            }
+            Act::Pause => rec_order(Order::Pause),
             Act::Search => {
                 let q = self.query.clone();
                 self.open_field(Field::Search, &q);
@@ -4703,8 +4548,7 @@ impl Ui {
                 }
             }
             Act::Copy(p) => {
-                let ok = media::data_object(&p).and_then(|d| OleSetClipboard(&d)).and_then(|_| OleFlushClipboard()).is_ok();
-                if ok {
+                if copy_file(&p) {
                     self.say("Copied");
                 } else {
                     self.fail("Not copied");
@@ -4908,10 +4752,11 @@ impl Ui {
             }
             Act::Hotkey(i) => self.capture_key = (self.capture_key != Some(i)).then_some(i),
             Act::Browse => return self.browse(),
+            #[cfg(target_os = "linux")]
+            Act::PickScreen => rec_order(Order::Screen),
             Act::Folder => {
                 let _ = std::fs::create_dir_all(&self.s.folder);
-                let t = wide(&self.s.folder.display().to_string());
-                ShellExecuteW(self.hwnd, w!("open"), PCWSTR(t.as_ptr()), None, None, SW_SHOWNORMAL);
+                open_folder(self.hwnd, &self.s.folder);
             }
             Act::Nothing | Act::CloseMenu | Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::Gain | Act::PartLevel(_) => {}
         }
@@ -4994,7 +4839,7 @@ impl Ui {
             // A clip can be dragged into Discord, a folder or another program. In this window nothing moves.
             Act::Open(p) if x < 0.0 || y < 0.0 || x >= self.w || y >= self.h => {
                 self.down = None;
-                let _ = ReleaseCapture();
+                release_mouse();
                 media::carry(&p);
             }
             _ => {}
@@ -5002,8 +4847,7 @@ impl Ui {
     }
 
     unsafe fn key(&mut self, vk: u32) {
-        let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-        let (ctrl, alt, shift) = (held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT));
+        let (ctrl, alt, shift) = held();
         let k = VIRTUAL_KEY(vk as u16);
         if let Some(i) = self.capture_key {
             if [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].contains(&k) {
@@ -5161,475 +5005,232 @@ impl Ui {
         self.redraw();
     }
 
-}
-
-fn xy(lp: LPARAM) -> (i32, i32) {
-    ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32)
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if UI.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
+    /// Enter, Tab, Esc and some other keys in the open text field. False: the key is for the field itself.
+    unsafe fn field_key(&mut self, key: VIRTUAL_KEY, ctrl: bool) -> bool {
+        let Some((_, f)) = self.field else { return false };
+        match (key, f) {
+            // Enter, Tab and Esc end the text field.
+            (VK_RETURN | VK_TAB | VK_ESCAPE, _) => {
+                self.close_field(key != VK_ESCAPE);
+                focus(self.hwnd);
+            }
+            (VK_A, _) if ctrl => self.select(0, self.ink.text.len() as u32),
+            // One step longer or shorter.
+            (VK_UP | VK_DOWN, Field::Length(_)) => {
+                let (s, now) = (settings::stops(), self.ink.seconds);
+                let next = if key == VK_UP { s.iter().find(|v| **v > now) } else { s.iter().rev().find(|v| **v < now) };
+                if let Some(v) = next {
+                    self.set_span(*v);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
-    let ui = &mut *UI;
-    let scale = ui.scale;
-    match msg {
-        WM_NCCALCSIZE if wp.0 == 1 => {
-            // The whole window is ours, so Windows draws no line around it. `WM_NCHITTEST` makes the edges.
-            if ui.full.is_none() && IsZoomed(hwnd).as_bool() {
-                // A maximized window is larger than the screen by its edges.
-                let p = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
-                let d = GetDpiForWindow(hwnd);
-                let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d);
-                let (x, y) = (GetSystemMetricsForDpi(SM_CXSIZEFRAME, d) + pad, GetSystemMetricsForDpi(SM_CYSIZEFRAME, d) + pad);
-                let q = &mut p.rgrc[0];
-                (q.left, q.top, q.right, q.bottom) = (q.left + x, q.top + y, q.right - x, q.bottom - y);
-            }
-            return LRESULT(0);
-        }
-        WM_NCHITTEST => {
-            let d = DefWindowProcW(hwnd, msg, wp, lp);
-            if d.0 != HTCLIENT as isize {
-                return d;
-            }
-            let (sx, sy) = xy(lp);
-            let mut p = POINT { x: sx, y: sy };
-            let _ = ScreenToClient(hwnd, &mut p);
-            let (x, y) = (p.x as f32 / scale, p.y as f32 / scale);
-            let fixed = ui.full.is_some() || IsZoomed(hwnd).as_bool();
-            // The edges to change the size, with larger corners.
-            const E: f32 = 6.0;
-            let edge = !fixed && (x < E || y < E - 1.0 || x >= ui.w - E || y >= ui.h - E);
-            let (l, t, rt, b) = (x < 2.0 * E, y < 2.0 * E, x >= ui.w - 2.0 * E, y >= ui.h - 2.0 * E);
-            let area = if edge {
-                match (l, t, rt, b) {
-                    (true, true, ..) => HTTOPLEFT,
-                    (_, true, true, _) => HTTOPRIGHT,
-                    (true, _, _, true) => HTBOTTOMLEFT,
-                    (_, _, true, true) => HTBOTTOMRIGHT,
-                    (true, ..) => HTLEFT,
-                    (_, true, ..) => HTTOP,
-                    (_, _, true, _) => HTRIGHT,
-                    _ => HTBOTTOM,
-                }
-            } else if ui.full.is_some() {
-                HTCLIENT
-            } else if y < BAR && ui.menu.is_none() && ui.confirm.is_none() && ui.at(x, y).is_none() {
-                HTCAPTION
-            } else {
-                HTCLIENT
-            };
-            return LRESULT(area as isize);
-        }
-        WM_GETMINMAXINFO => {
-            let m = &mut *(lp.0 as *mut MINMAXINFO);
-            // A small screen can be smaller than that.
-            let q = work_area();
-            m.ptMinTrackSize = POINT { x: ((MIN.0 * scale).ceil() as i32).min(q.right - q.left), y: ((MIN.1 * scale).ceil() as i32).min(q.bottom - q.top) };
-        }
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_PAINT => {
-            ui.paint();
-            let _ = ValidateRect(hwnd, None);
-        }
-        WM_SIZE => {
-            ui.redraw();
-        }
-        WM_DPICHANGED => {
-            ui.scale = (wp.0 & 0xffff) as f32 / 96.0;
-            ui.surf = None;
-            let q = &*(lp.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, None, q.left, q.top, q.right - q.left, q.bottom - q.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        WM_MOUSEMOVE => {
-            let (x, y) = xy(lp);
-            let old = ui.at(ui.mouse.0, ui.mouse.1);
-            ui.mouse = (x as f32 / scale, y as f32 / scale);
-            ui.moved = Instant::now();
-            let mut e = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            let _ = TrackMouseEvent(&mut e);
-            if let Some(p) = ui.ink.from.filter(|_| ui.field.is_some()) {
-                let to = ui.letter();
-                ui.select(p, to);
-            } else if ui.down.is_some() {
-                ui.drag();
-                ui.redraw();
-            } else if old != ui.at(ui.mouse.0, ui.mouse.1) {
-                ui.redraw();
-            }
-        }
-        WM_SETCURSOR if lp.0 as u32 & 0xffff == HTCLIENT => {
-            // The arrows show in which direction a thing can move.
-            let a = ui.down.as_ref().map(|d| d.0.clone()).or_else(|| ui.at(ui.mouse.0, ui.mouse.1).map(|h| h.1));
-            let id = match a {
-                Some(Act::Gain) => IDC_SIZENS,
-                Some(Act::TrimA | Act::TrimB) => IDC_SIZEWE,
-                _ => IDC_ARROW,
-            };
-            let over = ui.field.is_some() && ui.ink.at.has(ui.mouse.0, ui.mouse.1);
-            let id = if ui.ink.from.is_some() || over || matches!(ui.at(ui.mouse.0, ui.mouse.1), Some((_, Act::NameText | Act::GameName(_) | Act::Search))) { IDC_IBEAM } else { id };
-            SetCursor(LoadCursorW(None, id).unwrap_or_default());
-            return LRESULT(1);
-        }
-        // The balls in the save button turn only in the active window.
-        WM_ACTIVATE => {
-            ui.redraw();
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        }
-        WM_APP_EVENT => ui.recorder_event(wp.0),
-        WM_DISPLAYCHANGE => {
-            ui.screens = screens::list();
-            ui.redraw();
-        }
-        WM_MOUSELEAVE => {
-            if ui.menu.is_none() {
-                ui.mouse = (-1.0, -1.0);
-                ui.redraw();
-            }
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let (x, y) = xy(lp);
-            ui.mouse = (x as f32 / scale, y as f32 / scale);
-            let hit = ui.at(ui.mouse.0, ui.mouse.1);
-            if let Some((e, f)) = ui.field {
-                // A click in the open field puts the caret there, two clicks take the word.
-                if ui.ink.at.has(ui.mouse.0, ui.mouse.1) && !matches!(hit, Some((_, Act::ClearSearch))) {
-                    let p = ui.letter();
-                    if msg == WM_LBUTTONDBLCLK {
-                        let (a, b) = ui.word(p);
-                        ui.select(a, b);
-                    } else {
-                        let a = if wp.0 & 0x0004 != 0 { if ui.ink.caret == ui.ink.sel.0 { ui.ink.sel.1 } else { ui.ink.sel.0 } } else { p };
-                        ui.ink.from = Some(a);
-                        ui.select(a, p);
-                        SetCapture(hwnd);
-                    }
-                    let _ = SetFocus(e);
-                    return LRESULT(0);
-                }
-                // The slider belongs to the field.
-                if !matches!((&hit, f), (Some((_, Act::Span(i))), Field::Length(n)) if *i == n) {
-                    ui.close_field(true);
-                    let _ = SetFocus(hwnd);
-                }
-            } else {
-                let _ = SetFocus(hwnd);
-            }
-            ui.focus = None;
-            if ui.capture_key.is_some() && hit.as_ref().map_or(true, |h| !matches!(h.1, Act::Hotkey(_))) {
-                ui.capture_key = None;
-            }
-            if let Some((b, a)) = hit {
-                if a == Act::Gain && msg == WM_LBUTTONDBLCLK {
-                    ui.set_gain(1.0);
-                    ui.redraw();
-                    return LRESULT(0);
-                }
-                ui.gain_from = (ui.gain, ui.mouse.1);
-                ui.down = Some((a, b, ui.mouse.0, ui.mouse.1));
-                SetCapture(hwnd);
-                if matches!(ui.down.as_ref().unwrap().0, Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::PartLevel(_)) {
-                    ui.drag();
-                }
-            }
-            ui.redraw();
-        }
-        WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
-            ui.ink.from = None;
-            if let Some((a, b, ..)) = ui.down.take() {
-                let (x, y) = ui.mouse;
-                match a {
-                    Act::Quality | Act::MicVolume | Act::Volume => {
-                        // `drag` changed the value in place. Compare with the file, write and tell the recorder.
-                        let n = ui.s.clone();
-                        ui.s = Settings::load();
-                        ui.apply(n);
-                    }
-                    Act::Seek | Act::TrimA | Act::TrimB => ui.drag_pos = None,
-                    Act::Gain | Act::PartLevel(_) | Act::Span(_) => {}
-                    // Ctrl and Shift start a selection. After that, a click is enough.
-                    Act::Open(p) if b.has(x, y) && ui.menu.is_none() && (wp.0 & 0x000c != 0 || !ui.picked.is_empty()) => ui.pick(p, wp.0 & 0x0004 != 0),
-                    a if b.has(x, y) => ui.act(a),
-                    _ => {}
-                }
-            }
-            ui.redraw();
-        }
-        WM_RBUTTONUP => {
-            let (x, y) = xy(lp);
-            ui.mouse = (x as f32 / scale, y as f32 / scale);
-            ui.menu = None;
-            let hit = ui.at(ui.mouse.0, ui.mouse.1);
-            if let Some((_, Act::Save)) = hit {
-                if [2, 4].contains(&ui.state) {
-                    let b = ui.pill_box.0;
-                    ui.menu = Some((b.x - 7.0, BAR - 2.0, Menu::Pill));
-                }
-                ui.redraw();
-                return LRESULT(0);
-            }
-            let clip = match hit {
-                Some((_, Act::Open(p) | Act::Menu(p) | Act::Fav(p) | Act::Edit(p))) => Some(p),
-                Some((_, Act::Play)) if ui.view.page == Page::Viewer => ui.view.clip.clone(),
-                _ => None,
-            };
-            if let Some(p) = clip {
-                ui.menu = Some((ui.mouse.0, ui.mouse.1, Menu::Clip(p)));
-            }
-            ui.redraw();
-        }
-        // A mouse button as a key for clips. Its "button up" must not go back in the views.
-        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK if ui.capture_key.is_some() => {
-            ui.key_mouse = true;
-            ui.key(if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONDBLCLK) { 4 } else { 4 + (wp.0 >> 16 & 0xffff) as u32 });
-        }
-        WM_MBUTTONUP => ui.key_mouse = false,
-        WM_XBUTTONUP if std::mem::take(&mut ui.key_mouse) || ui.s.keys().iter().chain(&ui.s.record()).any(|k| k.vk == 4 + (wp.0 >> 16 & 0xffff) as u32) => {}
-        WM_XBUTTONUP => ui.act(if wp.0 >> 16 & 0xffff == 1 { Act::Back } else { Act::Forward }),
-        WM_MOUSEWHEEL => {
-            ui.menu = None;
-            let d = (wp.0 >> 16) as u16 as i16 as f32 * 0.9;
-            if ui.view.page == Page::Editor {
-                ui.pick_to -= d;
-            } else {
-                ui.scroll_to -= d;
-                ui.clamp_scroll();
-            }
-            ui.redraw();
-        }
-        WM_KEYDOWN => ui.key(wp.0 as u32),
-        WM_SYSKEYDOWN if ui.capture_key.is_some() || [VK_LEFT.0, VK_RIGHT.0].contains(&(wp.0 as u16)) => ui.key(wp.0 as u32),
-        WM_COMMAND => {
-            // 0x300 = the text changed, 0x200 = the field lost the focus
-            if let Some((e, f)) = ui.field {
-                ui.read_field();
-                match wp.0 >> 16 {
-                    0x300 if f == Field::Text => {
-                        let on = settings::name_parts(&ui.s.name).1;
-                        ui.s.name = settings::name_pattern(&ui.field_text(e), on);
-                        ui.redraw();
-                    }
-                    0x300 if f == Field::Search => {
-                        ui.query = ui.field_text(e);
-                        ui.scroll_to = 0.0;
-                        ui.redraw();
-                    }
-                    0x200 => ui.close_field(true),
-                    _ => {}
-                }
-            }
-        }
-        WM_TIMER if wp.0 == 4 => {
-            ui.ink.off = !ui.ink.off;
-            ui.redraw();
-        }
-        WM_TIMER if wp.0 == 2 => ui.step(),
-        WM_TIMER if wp.0 == 3 => ui.spin_step(),
-        WM_TIMER if wp.0 == 5 => {
-            ui.redraw();
-            ui.next_second();
-        }
-        WM_TIMER => ui.refresh(),
-        WM_PLAYER => ui.player_event(),
-        WM_WORKER => ui.worker_results(),
-        // The technical values. Only from the recorder.
-        WM_COPYDATA => {
-            let d = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
-            if d.dwData == crate::app::DATA_STATS && d.cbData < 100_000 && !d.lpData.is_null() && tray_window().map_or(false, |t| t.0 as usize == wp.0) {
-                let t = std::slice::from_raw_parts(d.lpData as *const u8, d.cbData as usize);
-                *ANSWER.lock().unwrap() = String::from_utf8_lossy(t).into_owned();
-            }
-        }
-        WM_CLOSE if ui.busy() => {
-            ui.closing = true;
-            if let Some(p) = &ui.player {
-                p.play(false);
-            }
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        // The user opened the window again.
-        WM_SHOWWINDOW if wp.0 == 1 => {
-            ui.closing = false;
-            return DefWindowProcW(hwnd, msg, wp, lp);
-        }
-        WM_DESTROY => {
-            ui.player = None;
-            PostQuitMessage(0);
-        }
-        _ => return DefWindowProcW(hwnd, msg, wp, lp),
-    }
-    LRESULT(0)
-}
 
-/// The screen without the taskbar.
-unsafe fn work_area() -> RECT {
-    let mut q = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut q as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    q
-}
-
-unsafe fn start_media() {
-    let _ = OleInitialize(None);
-    let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-}
-
-/// `updated` = the first start after an update.
-pub fn run(updated: bool) {
-    unsafe {
-        // Only one window. A second start shows the first one.
-        if let Some(old) = FindWindowW(UI_CLASS, None).ok().filter(|h| !h.is_invalid()) {
-            if IsIconic(old).as_bool() {
-                let _ = ShowWindow(old, SW_RESTORE);
+    /// The user changed the text in the field.
+    unsafe fn field_changed(&mut self) {
+        let Some((e, f)) = self.field else { return };
+        match f {
+            Field::Text => {
+                let on = settings::name_parts(&self.s.name).1;
+                self.s.name = settings::name_pattern(&edit_text(e), on);
+                self.redraw();
             }
-            if !IsWindowVisible(old).as_bool() {
-                let _ = ShowWindow(old, SW_SHOW);
+            Field::Search => {
+                self.query = edit_text(e);
+                self.scroll_to = 0.0;
+                self.redraw();
             }
-            let _ = SetForegroundWindow(old);
-            return;
-        }
-        update::clean(true);
-        let Some(hwnd) = create() else { return };
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        if updated {
-            (*UI).say(&format!("Updated to {}", update::VERSION));
-        }
-        if (*UI).s.updates {
-            (*UI).look_for_update();
-        }
-
-        run_loop(hwnd, None);
-        // From here on no file changes its place any more.
-        let _files = update::FILES.lock();
-        // The user closed the window during a recording: the new version comes with the next start of the program.
-        if (*UI).restart && (*UI).film.is_none() {
-            update::restart((*UI).state);
+            _ => {}
         }
     }
-}
 
-/// The main loop. `until` is only for tests.
-unsafe fn run_loop(hwnd: HWND, until: Option<Instant>) {
-        let mut msg = MSG::default();
-        let mut last = Instant::now();
-        while until.map_or(true, |u| Instant::now() < u) {
-            // While something moves: one picture for each picture of the screen. Else the program sleeps.
-            if (*UI).mo.busy && !IsIconic(hwnd).as_bool() {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == WM_QUIT {
-                        return;
-                    }
-                    // This loop makes the steps itself. The timer is for the time without this loop, for example while the window moves.
-                    if msg.message == WM_TIMER && msg.wParam.0 == 2 {
-                        continue;
-                    }
-                    handle(hwnd, &msg);
+    // What the mouse does. The system part of the window calls these.
+
+    /// Which part of the window is here? `fixed`: its size cannot change now.
+    fn area(&self, x: f32, y: f32, fixed: bool) -> Area {
+        // The edges to change the size, with larger corners.
+        const E: f32 = 6.0;
+        let edge = !fixed && (x < E || y < E - 1.0 || x >= self.w - E || y >= self.h - E);
+        let side = |low: bool, high: bool| if low { -1 } else { high as i32 };
+        if edge {
+            Area::Edge(side(x < 2.0 * E, x >= self.w - 2.0 * E), side(y < 2.0 * E, y >= self.h - 2.0 * E))
+        } else if self.full.is_none() && y < BAR && self.menu.is_none() && self.confirm.is_none() && self.at(x, y).is_none() {
+            Area::Title
+        } else {
+            Area::Inside
+        }
+    }
+
+    unsafe fn mouse_move(&mut self, x: f32, y: f32) {
+        let old = self.at(self.mouse.0, self.mouse.1);
+        self.mouse = (x, y);
+        self.moved = Instant::now();
+        if let Some(p) = self.ink.from.filter(|_| self.field.is_some()) {
+            let to = self.letter();
+            self.select(p, to);
+        } else if self.down.is_some() {
+            self.drag();
+            self.redraw();
+        } else if old != self.at(self.mouse.0, self.mouse.1) {
+            self.redraw();
+        }
+    }
+
+    fn mouse_gone(&mut self) {
+        if self.menu.is_none() {
+            self.mouse = (-1.0, -1.0);
+            self.redraw();
+        }
+    }
+
+    fn pointer(&self) -> Pointer {
+        // The arrows show in which direction a thing can move.
+        let a = self.down.as_ref().map(|d| d.0.clone()).or_else(|| self.at(self.mouse.0, self.mouse.1).map(|h| h.1));
+        let over = self.field.is_some() && self.ink.at.has(self.mouse.0, self.mouse.1);
+        if self.ink.from.is_some() || over || matches!(self.at(self.mouse.0, self.mouse.1), Some((_, Act::NameText | Act::GameName(_) | Act::Search))) {
+            return Pointer::Text;
+        }
+        match a {
+            Some(Act::Gain) => Pointer::UpDown,
+            Some(Act::TrimA | Act::TrimB) => Pointer::Sides,
+            _ => Pointer::Arrow,
+        }
+    }
+
+    unsafe fn mouse_down(&mut self, x: f32, y: f32, twice: bool, shift: bool) {
+        self.mouse = (x, y);
+        let hit = self.at(self.mouse.0, self.mouse.1);
+        if let Some((e, f)) = self.field {
+            // A click in the open field puts the caret there, two clicks take the word.
+            if self.ink.at.has(self.mouse.0, self.mouse.1) && !matches!(hit, Some((_, Act::ClearSearch))) {
+                let p = self.letter();
+                if twice {
+                    let (a, b) = self.word(p);
+                    self.select(a, b);
+                } else {
+                    let a = if shift { if self.ink.caret == self.ink.sel.0 { self.ink.sel.1 } else { self.ink.sel.0 } } else { p };
+                    self.ink.from = Some(a);
+                    self.select(a, p);
+                    hold_mouse(self.hwnd);
                 }
-                (*UI).step();
-                let _ = UpdateWindow(hwnd);
-                // 120 pictures per second are enough. A 240 Hz screen would double the work.
-                let t = Instant::now();
-                next_frame();
-                if last.elapsed().as_secs_f32() < 0.006 && t.elapsed().as_secs_f32() < 0.006 {
-                    next_frame();
-                }
-                last = Instant::now();
-            } else if GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                handle(hwnd, &msg);
-            } else {
+                focus(e);
                 return;
             }
+            // The slider belongs to the field.
+            if !matches!((&hit, f), (Some((_, Act::Span(i))), Field::Length(n)) if *i == n) {
+                self.close_field(true);
+                focus(self.hwnd);
+            }
+        } else {
+            focus(self.hwnd);
         }
-}
+        self.focus = None;
+        if self.capture_key.is_some() && hit.as_ref().map_or(true, |h| !matches!(h.1, Act::Hotkey(_))) {
+            self.capture_key = None;
+        }
+        if let Some((b, a)) = hit {
+            if a == Act::Gain && twice {
+                self.set_gain(1.0);
+                self.redraw();
+                return;
+            }
+            self.gain_from = (self.gain, self.mouse.1);
+            self.down = Some((a, b, self.mouse.0, self.mouse.1));
+            hold_mouse(self.hwnd);
+            if matches!(self.down.as_ref().unwrap().0, Act::Span(_) | Act::Quality | Act::MicVolume | Act::Volume | Act::Seek | Act::TrimA | Act::TrimB | Act::PartLevel(_)) {
+                self.drag();
+            }
+        }
+        self.redraw();
+    }
 
-unsafe fn handle(hwnd: HWND, msg: &MSG) {
-    let ui = &mut *UI;
-    if let Some((e, f)) = ui.field.filter(|f| f.0 == msg.hwnd) {
-        if msg.message == WM_KEYDOWN {
-            let key = VIRTUAL_KEY(msg.wParam.0 as u16);
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
-            match (key, f) {
-                // Enter, Tab and Esc end the text field.
-                (VK_RETURN | VK_TAB | VK_ESCAPE, _) => {
-                    ui.close_field(key != VK_ESCAPE);
-                    let _ = SetFocus(hwnd);
-                    return;
+    unsafe fn mouse_up(&mut self, ctrl: bool, shift: bool) {
+        release_mouse();
+        self.ink.from = None;
+        if let Some((a, b, ..)) = self.down.take() {
+            let (x, y) = self.mouse;
+            match a {
+                Act::Quality | Act::MicVolume | Act::Volume => {
+                    // `drag` changed the value in place. Compare with the file, write and tell the recorder.
+                    let n = self.s.clone();
+                    self.s = Settings::load();
+                    self.apply(n);
                 }
-                (VK_A, _) if ctrl => return ui.select(0, ui.ink.text.len() as u32),
-                // One step longer or shorter.
-                (VK_UP | VK_DOWN, Field::Length(_)) => {
-                    let (s, now) = (settings::stops(), ui.ink.seconds);
-                    let next = if key == VK_UP { s.iter().find(|v| **v > now) } else { s.iter().rev().find(|v| **v < now) };
-                    if let Some(v) = next {
-                        ui.set_span(*v);
-                    }
-                    return;
-                }
+                Act::Seek | Act::TrimA | Act::TrimB => self.drag_pos = None,
+                Act::Gain | Act::PartLevel(_) | Act::Span(_) => {}
+                // Ctrl and Shift start a selection. After that, a click is enough.
+                Act::Open(p) if b.has(x, y) && self.menu.is_none() && (ctrl || shift || !self.picked.is_empty()) => self.pick(p, shift),
+                a if b.has(x, y) => self.act(a),
                 _ => {}
             }
         }
-        let _ = TranslateMessage(msg);
-        DispatchMessageW(msg);
-        if ui.field.map_or(false, |f| f.0 == e) {
-            ui.read_field();
-        }
-        return;
+        self.redraw();
     }
-    let _ = TranslateMessage(msg);
-    DispatchMessageW(msg);
-}
 
-/// Make the window. It is not visible yet.
-unsafe fn create() -> Option<HWND> {
-    start_media();
-    let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-    let class = WNDCLASSW {
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(wndproc),
-        hInstance: instance,
-        lpszClassName: UI_CLASS,
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hIcon: load_icon(Mark::App, GetSystemMetrics(SM_CXICON)),
-        ..Default::default()
-    };
-    RegisterClassW(&class);
-    let Ok(hwnd) = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        UI_CLASS,
-        w!("OpenClip"),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        1080,
-        700,
-        None,
-        None,
-        instance,
-        None,
-    ) else {
-        return None;
-    };
-    let Ok(mut ui) = Ui::new(hwnd, Settings::load()) else { return None };
-    ui.scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-    let scale = ui.scale;
-    UI = Box::into_raw(Box::new(ui));
-    (*UI).read_favs();
-    let on = BOOL(1);
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
-    // Windows keeps its shadow around the window, but draws no line. Windows 11 has a colour for that line.
-    let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
-    let none = 0xffff_fffeu32;
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
-    // The new size also makes Windows ask for the frame again (WM_NCCALCSIZE).
-    let q = work_area();
-    let (sw, sh) = (q.right - q.left, q.bottom - q.top);
-    let (w, h) = (((WIN.0 * scale) as i32).min(sw), ((WIN.1 * scale) as i32).min(sh));
-    let _ = SetWindowPos(hwnd, None, q.left + (sw - w) / 2, q.top + (sh - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    let ui = &mut *UI;
-    ui.refresh();
-    SetTimer(hwnd, 1, 1000, None);
-    Some(hwnd)
+    unsafe fn mouse_right(&mut self, x: f32, y: f32) {
+        self.mouse = (x, y);
+        self.menu = None;
+        let hit = self.at(self.mouse.0, self.mouse.1);
+        if let Some((_, Act::Save)) = hit {
+            if [2, 4].contains(&self.state) {
+                let b = self.pill_box.0;
+                self.menu = Some((b.x - 7.0, BAR - 2.0, Menu::Pill));
+            }
+            self.redraw();
+            return;
+        }
+        let clip = match hit {
+            Some((_, Act::Open(p) | Act::Menu(p) | Act::Fav(p) | Act::Edit(p))) => Some(p),
+            Some((_, Act::Play)) if self.view.page == Page::Viewer => self.view.clip.clone(),
+            _ => None,
+        };
+        if let Some(p) = clip {
+            self.menu = Some((self.mouse.0, self.mouse.1, Menu::Clip(p)));
+        }
+        self.redraw();
+    }
+
+    /// The wheel moved by `d` pixels. Above zero: up.
+    fn wheel(&mut self, d: f32) {
+        self.menu = None;
+        if self.view.page == Page::Editor {
+            self.pick_to -= d;
+        } else {
+            self.scroll_to -= d;
+            self.clamp_scroll();
+        }
+        self.redraw();
+    }
+
+    /// A timer: 2 = something moves, 3 = the sign in the button, 4 = the caret, 5 = the time of a recording, 1 = each second.
+    unsafe fn tick(&mut self, nr: u32) {
+        match nr {
+            4 => {
+                self.ink.off = !self.ink.off;
+                self.redraw();
+            }
+            2 => self.step(),
+            3 => self.spin_step(),
+            5 => {
+                self.redraw();
+                self.next_second();
+            }
+            _ => self.refresh(),
+        }
+    }
+
+    /// The user closes the window. True: a thread still writes a file, so the window only hides until it is complete.
+    unsafe fn must_wait(&mut self) -> bool {
+        if self.busy() {
+            self.closing = true;
+            if let Some(p) = &self.player {
+                p.play(false);
+            }
+        }
+        self.busy()
+    }
 }
 
 // ---------------------------------------------------------------- pictures for review
@@ -5646,7 +5247,7 @@ pub fn shots(out: &Path, clips: &Path) {
         start_media();
         let _ = std::fs::create_dir_all(out);
         let s = Settings { folder: clips.to_path_buf(), ..Default::default() };
-        let mut ui = Ui::new(HWND::default(), s).expect("ui");
+        let mut ui = Ui::new(NO_WIN, s).expect("ui");
         const K: f32 = 1.5;
         ui.queue.bell.notify_all();
         ui.mo.still = true;
@@ -5662,9 +5263,9 @@ pub fn shots(out: &Path, clips: &Path) {
             let (bmp, s) = g.offscreen((w * K) as u32, (h * K) as u32, K).expect("offscreen");
             // Two passes: the first one asks for thumbnails and finds the places for the mouse.
             for _ in 0..2 {
-                s.rt.BeginDraw();
+                s.begin();
                 ui.draw(&s.canvas(g));
-                s.rt.EndDraw(None, None).expect("draw");
+                assert!(s.end(), "draw");
                 let t = Instant::now();
                 while ui.imgs.len() < ui.asked.len() && t.elapsed().as_secs() < 4 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -5704,10 +5305,7 @@ pub fn shots(out: &Path, clips: &Path) {
         let load = |ui: &mut Ui| {
             let t = Instant::now();
             while t.elapsed().as_secs() < 10 && ((ui.view.page == Page::Editor && ui.strip.iter().any(|s| s.1.is_none())) || ui.player.as_ref().map_or(true, |p| p.frame.is_none())) {
-                let mut m = MSG::default();
-                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&m);
-                }
+                pump();
                 ui.worker_results();
                 ui.player_event();
                 std::thread::sleep(std::time::Duration::from_millis(30));
@@ -5814,13 +5412,13 @@ pub fn shots(out: &Path, clips: &Path) {
         ui.s.clip_seconds = 90;
         snap(&mut ui, "09-settings-keys.png", w, h);
         let ink = |t: &str, a: u32| Ink { text: t.encode_utf16().collect(), sel: (a, t.len() as u32), caret: t.len() as u32, seconds: 90, ..Default::default() };
-        (ui.field, ui.ink) = (Some((HWND::default(), Field::Length(0))), ink("1:30", 4));
+        (ui.field, ui.ink) = (Some((NO_WIN, Field::Length(0))), ink("1:30", 4));
         snap(&mut ui, "09-settings-length.png", w, h);
         (ui.mo.still, ui.field) = (false, None);
         ui.mo.fixed = Some(0.2);
         for n in 0..6 {
             snap(&mut ui, &format!("09-settings-length-{n}.png"), w, h);
-            (ui.mo.fixed, ui.field) = (Some(0.03), Some((HWND::default(), Field::Length(0))));
+            (ui.mo.fixed, ui.field) = (Some(0.03), Some((NO_WIN, Field::Length(0))));
         }
         (ui.mo.still, ui.mo.fixed, ui.field) = (true, None, None);
         while let Some(k) = ui.s.next_key() {
@@ -5833,7 +5431,7 @@ pub fn shots(out: &Path, clips: &Path) {
         ui.s.name = "My clip {game} {time}".into();
         ui.update = update::State::New("0.2.0".into());
         snap(&mut ui, "09-settings-text.png", w, h);
-        (ui.field, ui.ink) = (Some((HWND::default(), Field::Text)), ink("My clip", 3));
+        (ui.field, ui.ink) = (Some((NO_WIN, Field::Text)), ink("My clip", 3));
         snap(&mut ui, "09-settings-typing.png", w, h);
         ui.field = None;
         ui.scroll_to = 9999.0;
@@ -5883,7 +5481,7 @@ pub fn shots(out: &Path, clips: &Path) {
         let (bmp, s) = ui.g.offscreen((pw * 2.0) as u32, (ph * 2.0) as u32, 2.0).expect("offscreen");
         let g = &*(&ui.g as *const Gfx);
         let c = s.canvas(g);
-        s.rt.BeginDraw();
+        s.begin();
         c.clear(FRAME);
         ui.mo.still = false;
         let row = [(Pill::Start, Pill::Wait), (Pill::Paused, Pill::Save), (Pill::Save, Pill::Saving), (Pill::Saving, Pill::Saved), (Pill::Saving, Pill::Failed), (Pill::Saved, Pill::Save)];
@@ -5897,43 +5495,51 @@ pub fn shots(out: &Path, clips: &Path) {
                 ui.draw_sign(&c);
             }
         }
-        s.rt.EndDraw(None, None).expect("draw");
+        assert!(s.end(), "draw");
         ui.g.save_png(&bmp, &out.join("13-signs.png")).expect("png");
         ui.mo.still = true;
 
-        // The tray menu, recording and paused.
-        use crate::tray::{self, Tray};
-        let (pw, ph) = (2.0 * (tray::W + 2.0 * tray::PAD), tray::H + 2.0 * tray::PAD);
-        let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
-        let c = s.canvas(g);
-        s.rt.BeginDraw();
-        c.clear(C(0x3d4a55, 1.0));
-        for (i, (state, film)) in [(2, 754_001), (crate::app::PAUSED, 0)].into_iter().enumerate() {
-            c.set_origin(i as f32 * pw / 2.0, 0.0);
-            Tray { logo: tray::logo(g, K), state, film, autostart: i == 0, s: ui.s.clone(), at: Some(1), mo: Motion::new(true) }.draw(&c);
-        }
-        s.rt.EndDraw(None, None).expect("draw");
-        ui.g.save_png(&bmp, &out.join("14-tray-menu.png")).expect("png");
-
-        // All popups on one picture, on a bright and dark ground like a game.
-        let (pw, ph) = (640.0, 630.0);
-        let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
-        let c = s.canvas(&ui.g);
-        s.rt.BeginDraw();
-        c.clear(C(0x3d4a55, 1.0));
-        c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
-        use toast::{Kind, Toast};
-        let img = ui.imgs.get(&first).cloned();
-        for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
-            let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
-            let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
-            c.set_origin(x, y);
-            t.draw(&c);
-        }
-        s.rt.EndDraw(None, None).expect("draw");
-        ui.g.save_png(&bmp, &out.join("11-popups.png")).expect("png");
+        #[cfg(windows)]
+        shots_of_others(&ui, g, &first, out);
         println!("done");
     }
+}
+
+/// The tray menu and the popups. On Linux other programs draw them.
+#[cfg(windows)]
+unsafe fn shots_of_others(ui: &Ui, g: &Gfx, first: &Path, out: &Path) {
+    const K: f32 = 1.5;
+    // The tray menu, recording and paused.
+    use crate::tray::{self, Tray};
+    let (pw, ph) = (2.0 * (tray::W + 2.0 * tray::PAD), tray::H + 2.0 * tray::PAD);
+    let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
+    let c = s.canvas(g);
+    s.begin();
+    c.clear(C(0x3d4a55, 1.0));
+    for (i, (state, film)) in [(2, 754_001), (crate::app::PAUSED, 0)].into_iter().enumerate() {
+        c.set_origin(i as f32 * pw / 2.0, 0.0);
+        Tray { logo: tray::logo(g, K), state, film, autostart: i == 0, s: ui.s.clone(), at: Some(1), mo: Motion::new(true) }.draw(&c);
+    }
+    assert!(s.end(), "draw");
+    ui.g.save_png(&bmp, &out.join("14-tray-menu.png")).expect("png");
+
+    // All popups on one picture, on a bright and dark ground like a game.
+    let (pw, ph) = (640.0, 630.0);
+    let (bmp, s) = ui.g.offscreen((pw * K) as u32, (ph * K) as u32, K).expect("offscreen");
+    let c = s.canvas(&ui.g);
+    s.begin();
+    c.clear(C(0x3d4a55, 1.0));
+    c.fill_v(r(0.0, 0.0, pw, ph), 0.0, C(0x8496a3, 1.0), C(0x28323a, 1.0));
+    use crate::toast::{Kind, Toast};
+    let img = ui.imgs.get(first).cloned();
+    for (i, kind) in [Kind::Saved, Kind::Ready, Kind::Failed, Kind::Hotkey, Kind::Stopped, Kind::Again, Kind::Update, Kind::Filming, Kind::Filmed, Kind::FilmFull, Kind::FilmFailed, Kind::FilmKept].into_iter().enumerate() {
+        let t = Toast { kind, img: img.clone(), len: Some(30.0), hotkey: "F8".into(), keys: "F8 30 s, F9 2 min".into(), record: Some("Ctrl+F8".into()) };
+        let (x, y) = (16.0 + (i % 2) as f32 * 300.0, 4.0 + (i / 2) as f32 * 100.0);
+        c.set_origin(x, y);
+        t.draw(&c);
+    }
+    assert!(s.end(), "draw");
+    ui.g.save_png(&bmp, &out.join("11-popups.png")).expect("png");
 }
 
 /// Six moments of three movements: sort, open a clip, open the menu.
@@ -5957,9 +5563,9 @@ unsafe fn motion_strip(ui: &mut Ui, out: &Path, clip: &Path) {
             _ => {}
         }
         for f in 0..90 {
-            s.rt.BeginDraw();
+            s.begin();
             ui.draw(&s.canvas(g));
-            let _ = s.rt.EndDraw(None, None);
+            s.end();
             if step > 0 && [3, 8, 14, 24].contains(&f) {
                 n += 1;
                 let _ = g.save_png(&bmp, &out.join(format!("12-motion-{n}.png")));
@@ -5983,7 +5589,7 @@ mod tests {
         unsafe {
             start_media();
             let dir = std::env::temp_dir().join("openclip-no-clips");
-            let mut ui = Ui::new(HWND::default(), Settings { folder: dir, ..Default::default() }).unwrap();
+            let mut ui = Ui::new(NO_WIN, Settings { folder: dir, ..Default::default() }).unwrap();
             ui.mo.still = true;
             ui.state = 2;
             ui.keys_bad = 1;
@@ -6004,8 +5610,7 @@ mod tests {
             let whole = |a: &Act| matches!(a, Act::Play | Act::Open(_) | Act::Nothing | Act::Seek | Act::TrimA | Act::TrimB | Act::Search);
             let mut check = |w: f32, h: f32| {
                 let mut bad = vec![];
-                let none = HWND::default();
-                for (page, field) in [(Page::Library, None), (Page::Viewer, None), (Page::Editor, None), (Page::Settings, None), (Page::Settings, Some((none, Field::Length(0)))), (Page::Values, None)] {
+                for (page, field) in [(Page::Library, None), (Page::Viewer, None), (Page::Editor, None), (Page::Settings, None), (Page::Settings, Some((NO_WIN, Field::Length(0)))), (Page::Values, None)] {
                     (ui.field, ui.ink.seconds) = (field, 95);
                     ui.view = View { page, clip: clip.clone().filter(|_| matches!(page, Page::Viewer | Page::Editor)) };
                     ui.cut = (10.0, 3000.0);
@@ -6015,9 +5620,9 @@ mod tests {
                     (ui.w, ui.h) = (w, h);
                     let g = &*(&ui.g as *const Gfx);
                     let (_b, s) = g.offscreen(w as u32, h as u32, 1.0).unwrap();
-                    s.rt.BeginDraw();
+                    s.begin();
                     ui.draw(&s.canvas(g));
-                    s.rt.EndDraw(None, None).unwrap();
+                    assert!(s.end());
                     for (i, (a, x)) in ui.hits.iter().enumerate() {
                         if a.x < 0.0 || a.right() > w + 0.5 || a.w < 12.0 {
                             bad.push(format!("{w}x{h} {page:?}: {x:?} at {a:?}"));
@@ -6050,6 +5655,89 @@ mod tests {
             println!("the layout works down to a width of {w}; then: {:?}", check(w - 10.0, MIN.1).first());
         }
     }
+
+    #[test]
+    fn disk_states() {
+        let here = std::env::temp_dir();
+        assert!(disk(&here, 1).is_none());
+        assert!(disk(&here.join("not there").join("yet"), 1).is_none(), "the recorder makes this folder");
+        assert!(disk(&here, u64::MAX) == Some(Pill::DiskFull));
+        #[cfg(windows)]
+        let gone = ('E'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))).find(|p| !p.exists()).unwrap();
+        #[cfg(windows)]
+        assert!(disk(&gone.join("Clips"), 1) == Some(Pill::NoFolder));
+    }
+
+    #[test]
+    fn known_clips_stay_known() {
+        let clip = |n: usize, bytes, len, game: Option<&str>| Clip {
+            path: format!("C:\\Clips\\Rocket League 2026-12-26 {n:05}.mp4").into(),
+            time: std::time::SystemTime::UNIX_EPOCH,
+            bytes,
+            len,
+            game: game.map(|g| g.into()),
+        };
+        let old: Vec<Clip> = (0..5000).map(|n| clip(n, n as u64, Some(n as f64), Some("Game"))).collect();
+        // 0 is gone, 7 has another size, 5000 is new.
+        let mut new: Vec<Clip> = (1..=5000).rev().map(|n| clip(n, if n == 7 { 1 } else { n as u64 }, None, None)).collect();
+        let t = Instant::now();
+        let other: Vec<PathBuf> = keep_known(&mut new, &old).iter().map(|c| c.path.clone()).collect();
+        println!("5000 clips: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(other, [clip(5000, 0, None, None).path, clip(7, 0, None, None).path]);
+        for (i, c) in new.iter().enumerate() {
+            let n = 5000 - i;
+            let known = n != 5000 && n != 7;
+            assert_eq!((c.len, c.game.is_some()), (known.then_some(n as f64), known), "{n}");
+        }
+    }
+
+    /// Time for one picture of each page, without a window: `OPENCLIP_TEST_CLIPS=folder cargo test ... paint_time`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn paint_time() {
+        unsafe {
+            let dir = PathBuf::from(std::env::var("OPENCLIP_TEST_CLIPS").expect("OPENCLIP_TEST_CLIPS"));
+            let mut ui = Ui::new(NO_WIN, Settings { folder: dir, ..Default::default() }).unwrap();
+            ui.queue.bell.notify_all();
+            (ui.mo.still, ui.state) = (true, 2);
+            let g = &*(&ui.g as *const Gfx);
+            for (w, h, k) in [(WIN.0, WIN.1, 1.0), (1920.0, 1040.0, 1.0), (2560.0 / 1.5, 1400.0 / 1.5, 1.5)] {
+                (ui.w, ui.h) = (w, h);
+                let (_, s) = g.offscreen((w * k) as u32, (h * k) as u32, k).unwrap();
+                for page in [Page::Library, Page::Viewer, Page::Editor, Page::Settings, Page::Values] {
+                    ui.show(View { page, clip: ui.clips.first().map(|c| c.path.clone()).filter(|_| matches!(page, Page::Viewer | Page::Editor)) });
+                    let draw = |ui: &mut Ui| {
+                        s.begin();
+                        ui.draw(&s.canvas(g));
+                        assert!(s.end());
+                    };
+                    let t = Instant::now();
+                    while t.elapsed().as_millis() < 900 {
+                        ui.worker_results();
+                        draw(&mut ui);
+                    }
+                    let mut ms = |all: bool| {
+                        let t = Instant::now();
+                        for _ in 0..40 {
+                            if all {
+                                s.px.borrow_mut().again();
+                            }
+                            draw(&mut ui);
+                        }
+                        t.elapsed().as_secs_f32() * 25.0
+                    };
+                    println!("{} x {} {page:?}: {:.2} ms, and {:.2} ms without a change", w * k, h * k, ms(true), ms(false));
+                }
+            }
+        }
+    }
+}
+
+/// With a real window and real messages.
+#[cfg(all(test, windows))]
+mod live {
+    use super::*;
 
     unsafe fn pump(ms: u128) {
         let t = Instant::now();
@@ -6109,39 +5797,6 @@ mod tests {
         mouse(h, WM_MOUSEMOVE, x, y);
         mouse(h, WM_LBUTTONDOWN, x, y);
         mouse(h, WM_LBUTTONUP, x, y);
-    }
-
-    #[test]
-    fn disk_states() {
-        let here = std::env::temp_dir();
-        assert!(disk(&here, 1).is_none());
-        assert!(disk(&here.join("not there").join("yet"), 1).is_none(), "the recorder makes this folder");
-        assert!(disk(&here, u64::MAX) == Some(Pill::DiskFull));
-        let gone = ('E'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))).find(|p| !p.exists()).unwrap();
-        assert!(disk(&gone.join("Clips"), 1) == Some(Pill::NoFolder));
-    }
-
-    #[test]
-    fn known_clips_stay_known() {
-        let clip = |n: usize, bytes, len, game: Option<&str>| Clip {
-            path: format!("C:\\Clips\\Rocket League 2026-12-26 {n:05}.mp4").into(),
-            time: std::time::SystemTime::UNIX_EPOCH,
-            bytes,
-            len,
-            game: game.map(|g| g.into()),
-        };
-        let old: Vec<Clip> = (0..5000).map(|n| clip(n, n as u64, Some(n as f64), Some("Game"))).collect();
-        // 0 is gone, 7 has another size, 5000 is new.
-        let mut new: Vec<Clip> = (1..=5000).rev().map(|n| clip(n, if n == 7 { 1 } else { n as u64 }, None, None)).collect();
-        let t = Instant::now();
-        let other: Vec<PathBuf> = keep_known(&mut new, &old).iter().map(|c| c.path.clone()).collect();
-        println!("5000 clips: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
-        assert_eq!(other, [clip(5000, 0, None, None).path, clip(7, 0, None, None).path]);
-        for (i, c) in new.iter().enumerate() {
-            let n = 5000 - i;
-            let known = n != 5000 && n != 7;
-            assert_eq!((c.len, c.game.is_some()), (known.then_some(n as f64), known), "{n}");
-        }
     }
 
     /// Time for one picture in each view, in a hidden window. Uses the same folder as `click_through`.

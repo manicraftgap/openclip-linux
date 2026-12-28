@@ -837,7 +837,7 @@ fn start_again() {
 unsafe extern "system" fn crashed(e: *const windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
     // First the new start: after a crash the log can fail too.
     start_again();
-    crate::log::crash_in(e);
+    crate::os::crash_in(e);
     1 // End the process without the window of Windows.
 }
 

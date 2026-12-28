@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -49,7 +48,7 @@ pub fn large(store: &Arc<Store>, size: u32) -> Data {
     Data::Disk(Arc::new(Block { store: store.clone(), at: 0 }), 0, size)
 }
 
-/// A temporary file. Windows removes it when the program ends, also after a crash.
+/// A temporary file. The system removes it when the program ends, also after a crash.
 pub struct Store {
     file: File,
     /// The used parts: start and end, in order.
@@ -70,19 +69,12 @@ impl Drop for Block {
 
 impl Store {
     pub fn new() -> io::Result<Arc<Store>> {
-        const TEMPORARY: u32 = 0x100;
-        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        static NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let nr = NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("openclip-replay-{}-{nr}.tmp", std::process::id()));
-        // No other program can open it.
-        let file = File::options().read(true).write(true).create(true).truncate(true).share_mode(0).attributes(TEMPORARY).custom_flags(DELETE_ON_CLOSE).open(path)?;
-        Ok(Arc::new(Store { file, used: Default::default() }))
+        Ok(Arc::new(Store { file: crate::os::temporary_file()?, used: Default::default() }))
     }
 
     fn read(&self, mut at: u64, mut v: &mut [u8]) -> io::Result<()> {
         while !v.is_empty() {
-            let n = self.file.seek_read(v, at)?;
+            let n = crate::os::read_at(&self.file, v, at)?;
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
@@ -106,7 +98,7 @@ impl Store {
         };
         let mut at = block.at;
         while !v.is_empty() {
-            let k = self.file.seek_write(v, at)?;
+            let k = crate::os::write_at(&self.file, v, at)?;
             if k == 0 {
                 return Err(ErrorKind::WriteZero.into());
             }

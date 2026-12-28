@@ -85,6 +85,10 @@ def ico(name, images):
         at += len(d)
     (here / name).write_bytes(head + b"".join(data))
     print(name, at, "bytes")
+    if name.startswith("tray-"):
+        # For the bar on Linux: the largest one without a format, 4 bytes for each pixel in the order alpha, red, green, blue.
+        px = np.array(images[-1].convert("RGBA"))
+        (here / name.replace(".ico", ".argb")).write_bytes(px[..., [3, 0, 1, 2]].tobytes())
 
 def metal(n, middle="play", light=1.0):
     """The logo itself, with its shading. `light` makes it darker."""

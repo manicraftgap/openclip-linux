@@ -1,23 +1,16 @@
 //! The recorder thread: capture, encode, keep the last N seconds, save on request.
 
 use crate::encoder::RateControl;
+use crate::os::{now as qpc, Result, SYSTEMTIME, WM_APP};
 use crate::{audio, capture, encoder, film, h264, mp4, ring};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use windows::core::Result;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, SYSTEMTIME, WPARAM};
-use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, GetCurrentProcess, SetProcessWorkingSetSize, SetWaitableTimer, WaitForSingleObject,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
-    TIMER_ALL_ACCESS,
-};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// Measurements in the tests of the Windows files.
+#[cfg(windows)]
+pub use crate::os::QueryThreadCycleTime;
 
 /// Posted to the tray window after a save. The result is in `RESULTS`.
 pub const WM_APP_SAVED: u32 = WM_APP + 2;
@@ -155,14 +148,6 @@ impl Shared {
     }
 }
 
-fn qpc() -> i64 {
-    let mut v = 0;
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut v);
-    }
-    v
-}
-
 /// The path of a new clip. It never replaces a file.
 pub fn clip_path(folder: &Path, name: &Naming, game: Option<&str>, time: SYSTEMTIME) -> PathBuf {
     let n = crate::settings::clip_name(&name.pattern, game, time, name.date);
@@ -223,27 +208,6 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
     v
 }
 
-#[link(name = "kernel32")]
-extern "system" {
-    pub fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
-}
-
-/// False on the lock screen and while Windows asks for the administrator.
-fn desktop_is_open() -> bool {
-    use windows::Win32::System::StationsAndDesktops::*;
-    unsafe {
-        match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
-            Ok(d) => {
-                let mut b = [0u16; 32];
-                let ok = GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(b.as_mut_ptr() as *mut _), 64, None).is_ok();
-                let _ = CloseDesktop(d);
-                ok && String::from_utf16_lossy(&b).trim_end_matches('\0') == "Default"
-            }
-            Err(_) => false,
-        }
-    }
-}
-
 /// What the tray program must do about a recorder that has a problem.
 #[derive(PartialEq, Debug)]
 pub enum Alarm {
@@ -292,23 +256,12 @@ impl Guard {
 
 /// Record until `shared.quit` is set. After an error (GPU reset, no desktop), try again.
 pub fn run(cfg: Config, shared: Arc<Shared>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    run_loop(cfg, shared);
-    unsafe {
-        CoUninitialize();
-    }
+    crate::os::media_thread(|| run_loop(cfg, shared));
 }
 
 fn run_loop(cfg: Config, shared: Arc<Shared>) {
     while !shared.quit.load(Ordering::Relaxed) {
-        // Media Foundation starts one time for the life of the program.
-        static MF: std::sync::Once = std::sync::Once::new();
-        MF.call_once(|| unsafe {
-            let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-        });
-        crate::stamp("Media Foundation started");
+        crate::os::start_media();
         let r = record(&cfg, &shared);
         shared.film_ms.store(0, Ordering::Relaxed);
         shared.state.store(STATE_ERROR, Ordering::Relaxed);
@@ -385,12 +338,7 @@ pub static RESULTS: std::sync::Mutex<std::collections::VecDeque<Option<PathBuf>>
 pub fn saved(shared: &Shared, clip: Option<PathBuf>) {
     RESULTS.lock().unwrap().push_back(clip);
     shared.saves_done.fetch_add(1, Ordering::Relaxed);
-    let hwnd = shared.notify.load(Ordering::Relaxed);
-    if hwnd != 0 {
-        unsafe {
-            let _ = PostMessageW(HWND(hwnd as *mut _), WM_APP_SAVED, WPARAM(0), LPARAM(0));
-        }
-    }
+    crate::os::post(shared.notify.load(Ordering::Relaxed), WM_APP_SAVED, 0);
 }
 
 /// Did the user ask for a clip? Then save it. `n` = the number of the next frame.
@@ -407,7 +355,7 @@ fn save_clip(cfg: &Config, shared: &Arc<Shared>, ring: &ring::Ring, n: u64, size
     let clip_end = n;
     let (sps, pps) = (ring.sps.clone(), ring.pps.clone());
     let game = shared.game.lock().unwrap().clone();
-    let (folder, name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), unsafe { GetLocalTime() });
+    let (folder, name, time) = (cfg.folder.clone(), shared.name.lock().unwrap().clone(), crate::os::local_time());
     let open = Open::new();
     let shared2 = shared.clone();
     let ash = sound.cloned();
@@ -530,18 +478,14 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let mut scratch: Vec<u8> = Vec::new();
     let frame_time = 10_000_000 / fps as i64;
 
-    let mut freq = 0;
-    unsafe {
-        let _ = QueryPerformanceFrequency(&mut freq);
-    }
-    // It closes itself, also after an error.
-    let timer = unsafe { windows::core::Owned::new(CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?) };
+    let freq = crate::os::ticks_per_second();
+    let timer = crate::os::Timer::new()?;
     let start = qpc();
     let mut n: u64 = 0;
     let start_frames = fps as u64 * 5;
     shared.state.store(STATE_RECORDING, Ordering::Relaxed);
     if cfg.test {
-        println!("thread recorder {}", unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+        println!("thread recorder {}", crate::os::thread_id());
     }
     if let Some(t) = crate::START.get() {
         println!("recording {} ms after program start", t.elapsed().as_millis());
@@ -586,16 +530,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let mut bytes_total: u64 = 0;
     // Test mode: CPU cycles of this thread, per part of the loop.
     let test = cfg.test;
-    let cyc = || -> u64 {
-        let mut c = 0u64;
-        if !test {
-            return 0;
-        }
-        unsafe {
-            QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut c);
-        }
-        c
-    };
+    let cyc = || if test { crate::os::thread_cycles() } else { 0 };
     // The counters start after the first 5 seconds, so they show the steady state.
     let parts = std::cell::Cell::new([0u64; 5]);
     let counts = std::cell::Cell::new([0u64; 5]);
@@ -635,8 +570,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
         if gone >= 5000 {
             // On the lock screen there is nothing to record. But when the user is there, a new start can help:
             // after a reset of the graphics driver the old device never works again.
-            if desktop_is_open() {
-                return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST.into());
+            if crate::os::desktop_is_open() {
+                return Err(crate::os::screen_lost());
             }
             gone = 0;
         }
@@ -677,17 +612,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 n = on_time;
             }
             let due = start + (n as i64 * freq) / fps as i64;
-            let wait_until = |due: i64| {
-                let wait = due - qpc();
-                if wait > 0 {
-                    let rel = -(wait * 10_000_000 / freq);
-                    unsafe {
-                        if SetWaitableTimer(*timer, &rel, 0, None, None, false).is_ok() {
-                            WaitForSingleObject(*timer, INFINITE);
-                        }
-                    }
-                }
-            };
+            let wait_until = |due: i64| timer.until(due, freq);
             if let Some(ms) = cap.holds() {
                 // Give the image back some ms early and take the first new one: it is the only one that
                 // Windows copies for this frame.
@@ -788,11 +713,7 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
             trimmed = true;
             parts.set([0; 5]);
             counts.set([0; 5]);
-            // The start used RAM pages that the recorder never touches again
-            // (driver and encoder set-up code). Give them back to Windows.
-            unsafe {
-                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-            }
+            crate::os::trim_memory();
         }
 
         let want = shared.film.load(Ordering::Relaxed);
@@ -852,8 +773,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
     let (p, k) = (parts.get(), counts.get());
     let each = |i: usize| p[i] / k[i].max(1) / 1000;
     println!(
-        "after 5 s, thousand cycles per call (calls): wait {} ({}) grab {} ({}) convert {} ({}) encode {} ({}) poll {} ({}), sum {} million",
-        each(0), k[0], each(1), k[1], each(2), k[2], each(3), k[3], each(4), k[4],
+        "after 5 s, thousand {} per call (calls): wait {} ({}) grab {} ({}) convert {} ({}) encode {} ({}) poll {} ({}), sum {} million",
+        crate::os::CYCLES, each(0), k[0], each(1), k[1], each(2), k[2], each(3), k[3], each(4), k[4],
         p.iter().sum::<u64>() / 1_000_000
     );
     println!("work per frame: mean {:.2} ms, max {:.2} ms", ms(work_sum) / made.max(1) as f64, ms(work_max));

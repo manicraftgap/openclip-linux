@@ -725,6 +725,62 @@ impl Overlap {
     }
 }
 
+/// A clip that is open to look at it: its pictures as they are in the file. linux/player.rs decodes them.
+#[cfg(target_os = "linux")]
+pub struct Reader {
+    f: File,
+    video: Track,
+}
+
+#[cfg(target_os = "linux")]
+impl Reader {
+    pub fn open(src: &Path) -> io::Result<Reader> {
+        let mut f = File::open(src)?;
+        let (_, tracks) = index(&mut f)?;
+        let video = tracks.into_iter().find(|t| t.video && !t.samples.is_empty()).ok_or(bad("no video"))?;
+        Ok(Reader { f, video })
+    }
+
+    /// The name of the format, for example "avc1", and the header for the decoder.
+    pub fn format(&self) -> ([u8; 4], Vec<u8>) {
+        let s = &self.video.stsd;
+        let name = s.get(20..24).map_or(*b"none", |n| n.try_into().unwrap());
+        let header = [b"avcC", b"hvcC", b"av1C"].iter().find_map(|h| {
+            let i = s.windows(4).position(|w| w == *h)?;
+            s.get(i + 4..i - 4 + be32(s, i - 4).ok()? as usize)
+        });
+        (name, header.unwrap_or(&[]).to_vec())
+    }
+
+    /// Seconds.
+    pub fn len(&self) -> f64 {
+        let v = &self.video;
+        v.samples.iter().rev().take(20).map(|s| v.time(s) + s.len as f64 / v.scale as f64).fold(0.0, f64::max)
+    }
+
+    /// The frame that a player shows at second `t`.
+    pub fn at(&self, t: f64) -> usize {
+        let v = &self.video;
+        // The frames are in the order of the file, and that is not always the order in time.
+        let near = v.samples.iter().enumerate().filter(|(_, s)| v.time(s) <= t + 0.0005).max_by(|a, b| v.time(a.1).total_cmp(&v.time(b.1)));
+        near.or_else(|| v.samples.iter().enumerate().min_by(|a, b| v.time(a.1).total_cmp(&v.time(b.1)))).map_or(0, |x| x.0)
+    }
+
+    /// The keyframe where a decoder must start for frame `i`.
+    pub fn key(&self, i: usize) -> usize {
+        self.video.samples[..=i].iter().rposition(|s| s.key).unwrap_or(0)
+    }
+
+    /// The data of frame `i`. None: there are no more.
+    pub fn read(&mut self, i: usize) -> io::Result<Option<Vec<u8>>> {
+        let Some(s) = self.video.samples.get(i) else { return Ok(None) };
+        let mut v = vec![0; s.size as usize];
+        self.f.seek(SeekFrom::Start(s.at))?;
+        self.f.read_exact(&mut v)?;
+        Ok(Some(v))
+    }
+}
+
 /// Which separate sounds the clip has.
 pub fn parts(src: &Path) -> [bool; 3] {
     let list = File::open(src).and_then(|mut f| index(&mut f)).map_or(vec![], |x| x.1);
@@ -954,7 +1010,7 @@ pub fn is_h264(src: &Path) -> bool {
 /// `read(x, y)` gives the sound between these seconds, and `len` is the length of all of it.
 fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32>>, len: f64, gain: f32, from: f64, bitrate: u32) -> io::Result<()> {
     let bitrate = if bitrate > 0 { bitrate } else { crate::audio::AAC_BITRATE };
-    let fail = |e: windows::core::Error| bad(&e.message());
+    let fail = |e: crate::os::Error| bad(&crate::os::message(&e));
     let mut aac = Aac::with(bitrate).map_err(fail)?;
     let mut data = vec![];
     let mut sizes = vec![];
@@ -968,8 +1024,9 @@ fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32
     const MANY: usize = 1400;
     let count = ((len * RATE as f64) as usize * 2).div_ceil(n);
     let mut pcm = vec![];
-    // Two more blocks: the encoder gives its last frames only after new input.
-    for i in 0..count + 2 {
+    // Two more blocks: the encoder gives its last frames only after new input. More when all its sound is late.
+    let late = (crate::audio::AAC_DELAY / FRAME) as usize;
+    for i in 0..count + 2 + late {
         if i % MANY == 0 {
             let at = |i: usize| (i as f64 * FRAME as f64 / RATE as f64).min(len);
             pcm = if i < count { read(at(i), at(i + MANY))? } else { vec![] };
@@ -985,7 +1042,7 @@ fn own_sound(t: &mut Track, read: &mut dyn FnMut(f64, f64) -> io::Result<Vec<f32
         at += *s as u64;
         Sample { at: (at - *s as u64) | OWN, size: *s, dts: i as u64 * FRAME as u64, len: FRAME as u32, shift: 0, key: true, sets: false }
     }).collect();
-    t.samples.truncate(count + 1);
+    t.samples.truncate(count + 1 + late);
     t.scale = RATE as u32;
     t.zero = crate::audio::AAC_DELAY - (from * RATE as f64) as i64;
     t.stsd.clear();
@@ -1239,6 +1296,20 @@ pub fn samples(src: &Path) -> (Vec<(Vec<u8>, bool, u64)>, Vec<Vec<u8>>, Vec<u8>)
     (get(video), mix.map_or(vec![], |t| get(t).into_iter().map(|x| x.0).collect()), video.stsd.clone())
 }
 
+/// The first sound of a clip as it is in the file: each frame of AAC, and the second at which its first sample plays.
+#[cfg(all(test, target_os = "linux"))]
+pub fn first_sound(src: &Path) -> io::Result<Vec<(f64, Vec<u8>)>> {
+    let mut f = File::open(src)?;
+    let (_, tracks) = index(&mut f)?;
+    let t = tracks.iter().find(|t| !t.video).ok_or(bad("no sound"))?;
+    t.samples.iter().map(|s| {
+        let mut v = vec![0; s.size as usize];
+        f.seek(SeekFrom::Start(s.at))?;
+        f.read_exact(&mut v)?;
+        Ok((t.time(s), v))
+    }).collect()
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1251,10 +1322,9 @@ pub mod tests {
     /// The picture of the clip OPENCLIP_TEST_FILE with new sound: the mix and three parts, each with its tone,
     /// written as the recorder does it. The tone of part 1 starts at second 2.
     pub fn clip_with_parts(out: &Path) -> f64 {
-        unsafe {
-            let _ = windows::Win32::System::Ole::OleInitialize(None);
-            windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, 1).unwrap();
-        }
+        #[cfg(windows)]
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        crate::os::start_media();
         let mut f = File::open(std::env::var("OPENCLIP_TEST_FILE").unwrap()).unwrap();
         let (_, tracks) = index(&mut f).unwrap();
         let v = tracks.iter().find(|t| t.video).unwrap();
@@ -1276,7 +1346,8 @@ pub mod tests {
         let sound: Vec<AudioInfo> = (0..4).map(|t| {
             let mut c = Coder::new_quiet().unwrap();
             let mut frames = vec![];
-            for b in 0..(len * RATE as f64) as i64 / FRAME + 3 {
+            let late = (crate::audio::AAC_DELAY / FRAME) as usize;
+            for b in 0..(len * RATE as f64) as i64 / FRAME + 3 + late as i64 {
                 let mut pcm = [0i16; FRAME as usize * 2];
                 for i in 0..FRAME {
                     let k = b * FRAME + i;
@@ -1285,6 +1356,7 @@ pub mod tests {
                 }
                 c.frame(&mut pcm, t != 2 || on(1, b * FRAME + FRAME - 1), &mut |f| frames.push(f)).unwrap();
             }
+            frames.drain(..late);
             AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
         }).collect();
         mp4::write(out, &VideoInfo { width: v.size.0 >> 16, height: v.size.1 >> 16, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
@@ -1294,10 +1366,9 @@ pub mod tests {
     /// Windows must play a beep at the right time in a new clip, after a cut, and with new sound.
     #[test]
     fn sound_at_the_right_time() {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-            windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_LITE).unwrap();
-        }
+        #[cfg(windows)]
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        crate::os::start_media();
         let dir = std::env::temp_dir().join(format!("openclip-sound-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = |n: &str| dir.join(n);
@@ -1326,7 +1397,8 @@ pub mod tests {
         let sound = |name: &'static str| {
             let mut c = Coder::new_quiet().unwrap();
             let mut frames = vec![];
-            for b in 0..2 * RATE / FRAME + 3 {
+            let late = (crate::audio::AAC_DELAY / FRAME) as usize;
+            for b in 0..2 * RATE / FRAME + 3 + late as i64 {
                 let mut pcm = [0i16; FRAME as usize * 2];
                 for i in 0..FRAME {
                     let k = b * FRAME + i + 7 * RATE / 1000;
@@ -1335,6 +1407,7 @@ pub mod tests {
                 }
                 c.frame(&mut pcm, true, &mut |f| frames.push(f)).unwrap();
             }
+            frames.drain(..late);
             AudioInfo { frames, lead_ms: 7, bitrate: AAC_BITRATE, name }
         };
         let clip = |p: &Path, fps: u32, count: u64, names: &[&'static str]| {
@@ -1347,7 +1420,7 @@ pub mod tests {
         clip(&b, 50, 101, &["OpenClip", PARTS[0], PARTS[2]]);
         near(&a, &[0.5, 1.5], 0.002);
         for (from, bitrate) in [(0.0, 0), (0.2, 0), (0.21, 0), (0.2, 128_000), (0.21, 128_000)] {
-            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&e.message())), &|_, _, _| Err(bad("no encoder here"))).unwrap();
+            cut(&a, &out, from, 9.0, &Sound { bitrate, ..Sound::SAME }, &|_| 0.0, &|p, x, y| unsafe { crate::media::pcm(p, x, y) }.map_err(|e| bad(&crate::os::message(&e))), &|_, _, _| Err(bad("no encoder here"))).unwrap();
             near(&out, &[0.5 - from, 1.5 - from], 0.002);
         }
         for f in ["a.mp4", "b.mp4", "cut.mp4"] {

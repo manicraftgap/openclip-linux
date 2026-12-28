@@ -3,12 +3,26 @@ name = "openclip"
 version = "0.3.0"
 edition = "2021"
 license = "MIT"
+autobins = false
 
-[dependencies]
+[[bin]]
+name = "openclip"
+path = "src/main.rs"
+
+# The window for Linux. A program of its own, so the recorder never loads its libraries.
+[[bin]]
+name = "openclip-ui"
+path = "src/gui.rs"
+required-features = ["gui"]
+
+[features]
+gui = ["dep:smithay-client-toolkit", "dep:tiny-skia", "dep:cosmic-text", "ashpd/file_chooser"]
+
+[target.'cfg(windows)'.dependencies]
 # Only for the `implement` macro. The `windows` crate uses the same version.
 windows-core = "0.58"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
   "implement",
@@ -60,9 +74,29 @@ features = [
   "Win32_UI_Shell_Common",
 ]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# The picture and the sound. Its build script reads the C headers, so it needs libclang.
+pipewire = { version = "0.10", features = ["v0_3_50"] }
+# H.264 (NVENC, VA-API or x264) and AAC. Only the bindings: src/linux/av.rs has what OpenClip needs on top.
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec"] }
+# D-Bus: the portal that asks which screen to record, the tray icon and the popups. All three share one zbus.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast"] }
+ksni = { version = "0.4", default-features = false, features = ["zruntime", "blocking"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+# Only for the window (`openclip-ui`), see `[features]`. The recorder has none of them.
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["xkbcommon"], optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"], optional = true }
+
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# For the window on Linux: it draws on the processor, so fast code is worth more than a small file.
+[profile.gui]
+inherits = "release"
+opt-level = 3

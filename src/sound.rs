@@ -1,9 +1,6 @@
 //! Two short sounds: a clip was saved, and a clip was not saved. They are calculated here, so there is no sound file.
 //! The popup process plays them. The recorder itself loads nothing for them.
 
-use windows::core::PCWSTR;
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
-
 const RATE: usize = 48_000;
 
 /// Start in seconds, pitch in Hz, time until the note is quiet.
@@ -55,11 +52,9 @@ fn wav(ok: bool) -> Vec<u8> {
 
 /// `wait`: return when the sound is over. Else it plays while the popup is there.
 pub fn play(ok: bool, wait: bool) {
-    // Windows reads the memory until the end of the sound. The process is short, so nobody frees it.
-    let f: &'static [u8] = Box::leak(wav(ok).into_boxed_slice());
-    unsafe {
-        let _ = PlaySoundW(PCWSTR(f.as_ptr() as *const u16), None, SND_MEMORY | SND_NODEFAULT | if wait { SND_SYNC } else { SND_ASYNC });
-    }
+    // The system reads the memory until the end of the sound. There are only these two, so nobody frees them.
+    static MADE: [std::sync::OnceLock<Vec<u8>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    crate::os::play(MADE[ok as usize].get_or_init(|| wav(ok)), wait);
 }
 
 #[cfg(test)]

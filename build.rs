@@ -21,6 +21,10 @@ fn entry(out: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 }
 
 fn main() {
+    // This program runs on the PC that builds. `cfg!(windows)` would ask for that one, and not for the target.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return println!("cargo:rerun-if-changed=build.rs");
+    }
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rerun-if-changed=openclip.manifest");
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
