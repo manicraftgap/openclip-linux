@@ -4,12 +4,13 @@
 //! Sync rule: as on Windows, see `lanes.rs`. PipeWire gives each packet the time of its cycle on the same clock as the
 //! frames of the video, so there is nothing to measure.
 //!
-//! Not here yet: a track of its own for the voice chat. Then lane 1 gets the sound of that program.
+//! While a program for voice chat plays, it has a part of its own, and the game too: see wires.rs. The mix does not change.
 
 use crate::av::{self, ff};
 pub use crate::lanes::*;
 use crate::os::{now, thread_id, Waker};
 use crate::pw::{self, sys, Link};
+use crate::wires::{Ends, Wires};
 use pipewire::keys::*;
 use pipewire::properties::properties;
 use pipewire::spa::{param::ParamType, pod::Pod, pod::Property, utils::Direction, utils::SpaTypes};
@@ -33,7 +34,17 @@ const EVERY: i64 = 250_000_000;
 
 const NS: i64 = 1_000_000_000;
 
-type Lanes = Rc<RefCell<[Lane; 3]>>;
+/// The whole output, the voice chat, the microphone, and the output without the voice chat.
+type Lanes = Rc<RefCell<[Lane; 4]>>;
+
+/// Where a sound comes from. The number is its lane.
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    Output = 0,
+    Voice = 1,
+    Mic = 2,
+    Game = 3,
+}
 
 /// The format of all sound here: 48 kHz, stereo, 16 bits.
 fn format(channels: u32) -> Vec<u8> {
@@ -57,7 +68,7 @@ fn buffers() -> Vec<u8> {
 /// The open sound of the output, or the microphone. It ends when this ends.
 struct Source {
     _news: StreamListener<()>,
-    _stream: StreamRc,
+    stream: StreamRc,
     /// PipeWire has no device for it now, for example when the only output is unplugged.
     failed: Rc<Cell<bool>>,
 }
@@ -74,18 +85,27 @@ fn tell(told: &Told, line: String) {
 
 impl Source {
     /// `want`: the name of the device in PipeWire (`node.name`). Empty = the default one.
-    fn open(link: &Link, mic: bool, want: &str, lanes: &Lanes, start: i64, sh: &Arc<AudioShared>, told: &Told) -> Result<Source> {
-        let what = if mic { "Microphone" } else { "Desktop sound" };
+    fn open(link: &Link, from: From, want: &str, lanes: &Lanes, start: i64, sh: &Arc<AudioShared>, told: &Told) -> Result<Source> {
+        let (what, name) = match from {
+            From::Output => ("Desktop sound", "openclip.desktop"),
+            From::Voice => ("Voice chat", "openclip.voice"),
+            From::Mic => ("Microphone", "openclip.microphone"),
+            From::Game => ("Game", "openclip.game"),
+        };
+        // The other two get their wires from wires.rs.
+        let device = matches!(from, From::Output | From::Mic);
         let mut p = properties! {
             *MEDIA_TYPE => "Audio",
             *MEDIA_CATEGORY => "Capture",
             *MEDIA_ROLE => "Production",
             *MEDIA_NAME => what,
             *APP_NAME => "OpenClip",
-            *NODE_NAME => if mic { "openclip.microphone" } else { "openclip.desktop" },
+            *NODE_NAME => name,
         };
-        if !mic {
+        if from == From::Output {
             p.insert(*STREAM_CAPTURE_SINK, "true");
+        }
+        if from != From::Mic {
             // Without a sound the output can sleep, as if nobody listened.
             p.insert(*NODE_PASSIVE, "true");
         }
@@ -95,12 +115,12 @@ impl Source {
         let stream = StreamRc::new(link.core.clone(), "OpenClip", p).map_err(pw::err(what))?;
         let (lanes, sh, told, failed) = (lanes.clone(), sh.clone(), told.clone(), Rc::new(Cell::new(false)));
         let (sh2, failed2) = (sh.clone(), failed.clone());
-        let lane = if mic { 2 } else { 0 };
         let news = stream
             .add_local_listener::<()>()
             .state_changed(move |_, _, _, new| {
                 failed2.set(matches!(new, StreamState::Error(_)));
                 match new {
+                    _ if !device => {}
                     StreamState::Streaming => {
                         sh2.opens.fetch_add(1, Ordering::Relaxed);
                         tell(&told, format!("{what}: on"));
@@ -123,7 +143,7 @@ impl Source {
                         if let Some((pcm, silent)) = sound_in(b) {
                             let n = pcm.len() as i64 / 2;
                             let ts = if (*b).time > 0 { (*b).time as i64 - delay } else { now() - n * NS / RATE };
-                            lanes.borrow_mut()[lane].packet(to_pos(ts, start), n, (!silent).then_some(pcm), &sh);
+                            lanes.borrow_mut()[from as usize].packet(to_pos(ts, start), n, (!silent).then_some(pcm), &sh);
                         }
                         stream.queue_raw_buffer(b);
                     }
@@ -133,8 +153,9 @@ impl Source {
             .map_err(pw::err(what))?;
         let (f, b) = (format(2), buffers());
         let mut params = [Pod::from_bytes(&f).unwrap(), Pod::from_bytes(&b).unwrap()];
-        stream.connect(Direction::Input, None, StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS, &mut params).map_err(pw::err(what))?;
-        Ok(Source { _news: news, _stream: stream, failed })
+        let auto = if device { StreamFlags::AUTOCONNECT } else { StreamFlags::empty() };
+        stream.connect(Direction::Input, None, auto | StreamFlags::MAP_BUFFERS, &mut params).map_err(pw::err(what))?;
+        Ok(Source { _news: news, stream, failed })
     }
 }
 
@@ -180,28 +201,37 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
         r.iter_mut().for_each(|r| r.fill(end));
         end as i64 * FRAME
     };
-    // The game or all desktop sound, the voice chat, and the microphone.
-    let lanes: Lanes = Rc::new(RefCell::new([0, 1, 2].map(|_| Lane::new(flushed))));
+    let lanes: Lanes = Rc::new(RefCell::new([0; 4].map(|_| Lane::new(flushed))));
     let mut sources = vec![];
     for (mic, want) in [(false, desktop), (true, mic)] {
         if let Some(want) = want {
             let told = Told::default();
-            sources.push((Source::open(&link, mic, want, &lanes, start, &sh, &told)?, mic, want, told));
+            sources.push((Source::open(&link, if mic { From::Mic } else { From::Output }, want, &lanes, start, &sh, &told)?, mic, want, told));
             sh.devices.lock().unwrap()[mic as usize] = if want.is_empty() { "default".into() } else { want.into() };
         }
     }
     // More than one source: the parts get their own rings and encoders. After an error they are there already.
-    let mut coders: Vec<Coder> = vec![];
-    if sources.len() > 1 || sh.rings.lock().unwrap().len() > 1 {
+    let parts = || -> Result<Vec<Coder>> {
         let mut r = sh.rings.lock().unwrap();
         if r.len() == 1 {
             let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
             r.extend(parts);
         }
-        coders = (0..3).map(|_| Coder::new_quiet()).collect::<Result<_>>()?;
+        (0..3).map(|_| Coder::new_quiet()).collect()
+    };
+    let mut coders: Vec<Coder> = vec![];
+    if sources.len() > 1 || sh.rings.lock().unwrap().len() > 1 {
+        coders = parts()?;
     }
+    // The programs that play, and our two streams for them. They are there from the first voice chat on.
+    let mut wires = desktop.map(|_| Wires::new(&link)).transpose()?;
+    let mut apart: Option<[Source; 2]> = None;
+    let told_voice = Told::default();
+    // How the parts are made, each from a moment on: does the game have its own lane, and does the mix need the voice chat?
+    let mut ways = std::collections::VecDeque::from([(i64::MIN, false, false)]);
+    let mut look = false;
     let mut pcm = [0i16; FRAME as usize * 2];
-    let mut parts_pcm = [[0i16; FRAME as usize * 2]; 3];
+    let mut parts_pcm = [[0i16; FRAME as usize * 2]; 4];
     let mut next = now();
     let mut look_at = 0;
     while !sh.quit.load(Ordering::Relaxed) {
@@ -209,6 +239,32 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
         link.wait(((next - now()) / 1_000_000 + 1).clamp(0, 250));
         if link.is_gone() {
             return Err(Error::other("PipeWire ended"));
+        }
+        if let (Some(w), Some(want)) = (&mut wires, desktop) {
+            if std::mem::take(&mut look) {
+                w.again();
+            }
+            let id = |i: usize| apart.as_ref().map(|a| a[i].stream.node_id());
+            let ends = Ends { desktop: sources[0].0.stream.node_id(), game: id(0), voice: id(1) };
+            if let Some(p) = w.update(&ends, want.is_empty()) {
+                if !p.voice.is_empty() && apart.is_none() {
+                    let open = |f| Source::open(&link, f, "", &lanes, start, &sh, &told_voice);
+                    apart = Some([open(From::Game)?, open(From::Voice)?]);
+                    look = true;
+                    if coders.is_empty() {
+                        coders = parts()?;
+                    }
+                }
+                let was = *ways.back().unwrap();
+                if (was.1, was.2) != (p.game, p.elsewhere) {
+                    // New wires need a moment.
+                    let ms = if p.game || p.elsewhere { 100 } else { 0 };
+                    ways.push_back((to_pos(now() + ms * 1_000_000, start), p.game, p.elsewhere));
+                    if p.game || p.elsewhere {
+                        tell(&told_voice, format!("The voice chat has a track of its own: {}{}", p.voice, if p.elsewhere { " (on another device)" } else { "" }));
+                    }
+                }
+            }
         }
         let t = now();
         if !woken.replace(false) && t < next {
@@ -219,24 +275,31 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
         if t >= look_at {
             look_at = t + 2 * NS;
             for (s, mic, want, told) in sources.iter_mut().filter(|s| s.0.failed.get()) {
-                *s = Source::open(&link, *mic, want, &lanes, start, &sh, told)?;
+                *s = Source::open(&link, if *mic { From::Mic } else { From::Output }, want, &lanes, start, &sh, told)?;
+                look = true;
             }
         }
         let mut lanes = lanes.borrow_mut();
         while lanes[0].flushed + FRAME <= to_pos(t, start) - MARGIN {
-            let mut on = [0, 1, 2].map(|i| lanes[i].take(&mut parts_pcm[i]));
+            while ways.get(1).is_some_and(|w| w.0 <= lanes[0].flushed) {
+                ways.pop_front();
+            }
+            let (_, game, voice) = ways[0];
+            let mut on = [0, 1, 2, 3].map(|i| lanes[i].take(&mut parts_pcm[i]));
             if on[2] {
                 on[2] = mic_level(&mut parts_pcm[2], sh.mic_volume.load(Ordering::Relaxed));
             }
-            if on.contains(&true) {
+            let any = on[0] || on[1] && voice || on[2];
+            if any {
                 for (k, o) in pcm.iter_mut().enumerate() {
-                    let sum: i32 = (0..3).filter(|i| on[*i]).map(|i| parts_pcm[i][k] as i32).sum();
+                    let sum: i32 = [0, 1, 2].into_iter().filter(|i| on[*i] && (*i != 1 || voice)).map(|i| parts_pcm[i][k] as i32).sum();
                     *o = sum.clamp(-32768, 32767) as i16;
                 }
             }
-            coder.frame(&mut pcm, on.contains(&true), &mut |f| sh.rings.lock().unwrap()[0].push(f))?;
+            coder.frame(&mut pcm, any, &mut |f| sh.rings.lock().unwrap()[0].push(f))?;
             for (i, c) in coders.iter_mut().enumerate() {
-                c.frame(&mut parts_pcm[i], on[i], &mut |f| sh.rings.lock().unwrap()[i + 1].push(f))?;
+                let from = if i == 0 && game { 3 } else { i };
+                c.frame(&mut parts_pcm[from], on[from], &mut |f| sh.rings.lock().unwrap()[i + 1].push(f))?;
             }
         }
     }

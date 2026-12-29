@@ -6,10 +6,11 @@
 //! * The surface below gets its picture before the window gets its hole, and it goes away after the hole is closed.
 //! * The place of the surface changes together with the window: Wayland takes it over with the next picture of the window.
 //! * The surface is larger than the hole. Hyprland makes round corners on each surface of a window. Without a border the
-//!   corners of the video would be missing, and the desktop would show through.
+//!   corners of the video would be missing, and the desktop would show through. The border is clear: a window that is a little
+//!   transparent (`opacity` in Hyprland, or while it opens) would show a dark frame around the clip and below its title.
 
 use super::*;
-use crate::media::{Core, Reel};
+use crate::media::{Core, EDGE, Reel};
 use crate::paint::Q;
 use sctk::dispatch2::Dispatch2;
 use sctk::reexports::client::protocol::{wl_buffer, wl_buffer::WlBuffer, wl_shm_pool::WlShmPool, wl_subsurface::WlSubsurface};
@@ -83,13 +84,14 @@ impl Film {
         if self.reel.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.0, &reel)) {
             self.reel.take().iter().flat_map(|r| &r.1).for_each(|b| b.destroy());
             let pool = shm.wl_shm().create_pool(reel.fd(), reel.bytes() as i32, qh, Quiet);
-            let all = (0..reel.count).map(|i| pool.create_buffer((i * reel.one()) as i32, w as i32, h as i32, w as i32 * 4, wl_shm::Format::Xrgb8888, qh, Owner(core.clone(), i))).collect();
+            let all = (0..reel.count).map(|i| pool.create_buffer((i * reel.one()) as i32, w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888, qh, Owner(core.clone(), i))).collect();
             pool.destroy();
             self.reel = Some((reel.clone(), all));
             self.place = None;
         }
         self.surface.attach(Some(&self.reel.as_ref().unwrap().1[n]), 0, 0);
-        self.surface.damage_buffer(reel.pad as i32, reel.pad as i32, reel.w as i32 + 2, reel.h as i32 + 2);
+        let (from, more) = ((reel.pad - EDGE) as i32, 2 * EDGE as i32);
+        self.surface.damage_buffer(from, from, reel.w as i32 + more, reel.h as i32 + more);
         if self.place.is_none() {
             // Until the window has its hole, this is one point behind it.
             self.viewport.set_source(reel.pad as f64, reel.pad as f64, 1.0, 1.0);

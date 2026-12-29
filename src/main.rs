@@ -56,6 +56,12 @@ mod av;
 #[path = "linux/ask.rs"]
 mod ask;
 #[cfg(target_os = "linux")]
+#[path = "linux/card.rs"]
+mod card;
+#[cfg(target_os = "linux")]
+#[path = "linux/cuda.rs"]
+mod cuda;
+#[cfg(target_os = "linux")]
 #[path = "linux/ipc.rs"]
 mod ipc;
 #[cfg(target_os = "linux")]
@@ -67,6 +73,9 @@ mod portal;
 #[cfg(target_os = "linux")]
 #[path = "linux/pw.rs"]
 mod pw;
+#[cfg(target_os = "linux")]
+#[path = "linux/wires.rs"]
+mod wires;
 
 // The window, and what only the window needs. Not on Linux yet. dust.rs, icons.rs and motion.rs have no Windows code.
 #[cfg(windows)]

@@ -2539,12 +2539,9 @@ impl Ui {
         let Some(path) = self.view.clip.clone() else { return };
         let full = self.full.is_some();
         if !full {
-            // What the clip does not cover shows the clip itself, large and dark.
+            // What the clip does not cover stays black. On a screen with another form than the clip these strips are narrow, and
+            // each picture in them looks like a fault of the clip.
             c.fill(p, 0.0, C(0, 1.0));
-            if let Some(i) = self.imgs.get(&path) {
-                c.image(&path.display().to_string(), i, p, 0.0);
-                c.fill(p, 0.0, C(0, 0.74));
-            }
         }
         self.video(c, p, 0.0);
         self.hits.push((p, Act::Play));

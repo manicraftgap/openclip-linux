@@ -40,6 +40,9 @@ mod audio;
 mod av;
 #[path = "linux/pw.rs"]
 mod pw;
+#[path = "linux/wires.rs"]
+#[allow(dead_code)] // audio.rs needs it for the recorder.
+mod wires;
 #[path = "linux/update.rs"]
 mod update;
 #[path = "linux/field.rs"]

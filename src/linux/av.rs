@@ -129,11 +129,26 @@ impl Buffer {
         Ok(Buffer(b))
     }
 
+    /// Open a card from NVIDIA. `id`: its number in CUDA.
+    pub fn nvidia(id: i32) -> Result<Buffer> {
+        let (mut b, id) = (std::ptr::null_mut(), CString::new(id.to_string())?);
+        check("CUDA", unsafe { ff::av_hwdevice_ctx_create(&mut b, ff::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA, id.as_ptr(), std::ptr::null_mut(), 0) })?;
+        Ok(Buffer(b))
+    }
+
+    /// The context that `nvidia` made: `cuda_ctx`, the first field of `AVCUDADeviceContext`.
+    pub fn context(&self) -> *mut std::ffi::c_void {
+        // Safe: this buffer holds an `AVHWDeviceContext`, and `hwctx` is what the kind of the card says.
+        unsafe { *((*(self.data as *mut ff::AVHWDeviceContext)).hwctx as *const *mut std::ffi::c_void) }
+    }
+
     /// A pool of NV12 pictures on the graphics card.
     pub fn pool(card: &Buffer, w: u32, h: u32, count: i32) -> Result<Buffer> {
+        let nvidia = unsafe { (*(card.data as *mut ff::AVHWDeviceContext)).type_ } == ff::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA;
         let pool = Buffer(some(unsafe { ff::av_hwframe_ctx_alloc(card.0) })?);
         let c = unsafe { &mut *(pool.data as *mut ff::AVHWFramesContext) };
-        (c.format, c.sw_format) = (ff::AVPixelFormat::AV_PIX_FMT_VAAPI, ff::AVPixelFormat::AV_PIX_FMT_NV12);
+        c.format = if nvidia { ff::AVPixelFormat::AV_PIX_FMT_CUDA } else { ff::AVPixelFormat::AV_PIX_FMT_VAAPI };
+        c.sw_format = ff::AVPixelFormat::AV_PIX_FMT_NV12;
         (c.width, c.height, c.initial_pool_size) = (w as i32, h as i32, count);
         check("the pictures on the graphics card", unsafe { ff::av_hwframe_ctx_init(pool.0) })?;
         Ok(pool)

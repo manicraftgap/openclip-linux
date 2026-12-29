@@ -25,6 +25,8 @@
           commonBuildInputs = with pkgs; [
             ffmpeg
             pipewire
+            # libEGL, for the pictures that stay on the graphics card.
+            libglvnd
           ];
 
           openclipRecorder = pkgs.rustPlatform.buildRustPackage {
@@ -162,6 +164,7 @@
             ffmpeg
             pipewire
             libxkbcommon
+            libglvnd
           ];
           shellHook = ''
             export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"

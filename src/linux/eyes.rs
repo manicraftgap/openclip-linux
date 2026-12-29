@@ -220,8 +220,11 @@ pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut
     Ok(())
 }
 
+/// So many points around the video have the colour of its edge.
+pub const EDGE: usize = 2;
+
 /// Pictures in memory that the compositor can read too. Each one has a border on all sides, and the video lies in the middle:
-/// see `Shell::place_film` for the reason.
+/// see film.rs for the reason. The border is clear, up to the `EDGE` around the video.
 pub struct Reel {
     fd: OwnedFd,
     map: *mut u8,
@@ -285,7 +288,26 @@ impl Reel {
     /// Bring a decoded picture to place `n`. False: it has another size or form.
     /// Safe when no other thread has this picture.
     pub unsafe fn put(&self, n: usize, f: &ff::AVFrame) -> bool {
-        (f.width as usize, f.height as usize) == (self.w, self.h) && colour::draw(f, self.picture(n), self.size().0 * 4, 2)
+        let ok = (f.width as usize, f.height as usize) == (self.w, self.h) && colour::draw(f, self.picture(n), self.size().0 * 4, EDGE);
+        if ok {
+            self.edges(n);
+        }
+        ok
+    }
+
+    /// `draw` makes the points at the right and below. The ones at the left and above must be there too: a picture that the
+    /// compositor makes larger mixes them into its first lines, and without them the clip has a dark edge there.
+    unsafe fn edges(&self, n: usize) {
+        let skip = self.size().0 * 4;
+        let all = std::slice::from_raw_parts_mut(self.map.add(n * self.one()), self.one());
+        let (l, len) = ((self.pad - EDGE) * 4, (self.w + 2 * EDGE) * 4);
+        for y in self.pad..self.pad + self.h + EDGE {
+            let line = &mut all[y * skip + l..][..len];
+            let first: [u8; 4] = line[EDGE * 4..][..4].try_into().unwrap();
+            line[..EDGE * 4].chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&first));
+        }
+        let top = self.pad * skip + l;
+        (1..=EDGE).for_each(|i| all.copy_within(top..top + len, top - i * skip));
     }
 
     /// A copy of picture `n`. `part`: only each so many-th point in both directions.
@@ -342,6 +364,33 @@ mod tests {
                 let i = bgra(&f, w).unwrap();
                 assert_eq!((i.w, i.h), if w == 20 { (20, 11) } else { (64, 36) });
                 assert!(i.px.chunks_exact(4).all(|p| p[..3].iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1) && p[3] == 255), "{y} {u} {v}: {:?}", &i.px[..4]);
+            }
+        }
+    }
+
+    /// All four edges go on for some points, and the rest of the border stays clear.
+    #[test]
+    fn border() {
+        let mut f = av::Frame::new().unwrap();
+        (f.width, f.height, f.format) = (64, 40, ff::AVPixelFormat::AV_PIX_FMT_YUV420P as i32);
+        f.allocate().unwrap();
+        for y in 0..40 {
+            for x in 0..64 {
+                unsafe { *f.data[0].add(y * f.linesize[0] as usize + x) = (30 + x + 3 * y) as u8 };
+            }
+        }
+        (1..3).for_each(|p| unsafe { std::ptr::write_bytes(f.data[p], 128, 20 * f.linesize[p] as usize) });
+        let r = Reel::new(64, 40, 2).unwrap();
+        assert!(unsafe { r.put(1, &f) });
+        let (w, h) = r.size();
+        let all = unsafe { std::slice::from_raw_parts(r.map, r.bytes()) };
+        assert!(all[..r.one()].iter().all(|b| *b == 0));
+        let at = |x: usize, y: usize| <[u8; 4]>::try_from(&all[r.one() + (y * w + x) * 4..][..4]).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let near = |v: usize, n: usize| v + EDGE >= r.pad && v < r.pad + n + EDGE;
+                let want = if near(x, 64) && near(y, 40) { at(x.clamp(r.pad, r.pad + 63), y.clamp(r.pad, r.pad + 39)) } else { [0; 4] };
+                assert!(at(x, y) == want && (want == [0; 4] || want[3] == 255), "{x}, {y}");
             }
         }
     }

@@ -18,7 +18,7 @@ pub use trim::{make_cut, own_name, same_picture, trim};
 use crate::audio::RATE;
 pub use crate::ears::levels;
 use crate::ears::{Ear, Ears, Point};
-pub use crate::eyes::{each_frame, thumb, Reel};
+pub use crate::eyes::{each_frame, thumb, Reel, EDGE};
 use crate::eyes::Eyes;
 use crate::gfx::Img;
 use crate::os::{now, Waker};

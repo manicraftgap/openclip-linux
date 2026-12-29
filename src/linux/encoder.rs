@@ -5,6 +5,7 @@
 //! frames of h264.rs need this. `StreamInfo::parse` looks at the real stream, and without them the recorder still works.
 
 use crate::av::{self, ff};
+use crate::cuda::Cuda;
 use crate::nv12::Picture;
 use std::io::{Error, Result};
 use std::rc::Rc;
@@ -30,6 +31,8 @@ pub struct Encoder {
     packet: av::Packet,
     /// Pictures in the memory of the graphics card, for VA-API. The others take the picture from RAM.
     on_card: Option<av::Buffer>,
+    /// The samples are on the card of NVENC, and the picture of the screen goes straight there.
+    there: bool,
     /// The encoder copies a picture before `encode` returns. So two are enough: the newest one, and the next one.
     samples: [Sample; 2],
     /// The newest input frame. With it the encoder can make a keyframe of a still screen.
@@ -78,7 +81,7 @@ impl Kind {
 }
 
 impl Encoder {
-    pub fn new(_device: &(), w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
+    pub fn new(cuda: &Option<Rc<Cuda>>, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
         let (want, cards) = (std::env::var("OPENCLIP_ENCODER").unwrap_or_default(), av::cards());
         let mut why = vec![];
         if cards.is_empty() && (want.is_empty() || want == "vaapi") {
@@ -89,17 +92,21 @@ impl Encoder {
             why.push(format!("OPENCLIP_ENCODER is \"{want}\", but it can only be nvenc, vaapi, vaapi:/dev/dri/renderD128 or x264"));
         }
         for kind in kinds {
+            // The way without RAM is only for NVENC. When that does not work, the usual one does.
+            let ways = if kind == Kind::Nvenc && cuda.is_some() { &[(true, false), (true, true), (false, false), (false, true)][..] } else { &[(false, false), (false, true)] };
             // Some cards have only the encoder with low power, and an old one from NVIDIA does not take the wish for one
             // reference picture. So there is a second try with another setting.
-            for second in [false, true] {
-                match Self::open(&kind, second, w, h, fps, rc, gop_frames) {
+            for &(there, second) in ways {
+                let last = !there && second;
+                match Self::open(&kind, cuda.as_deref().filter(|_| there), second, w, h, fps, rc, gop_frames) {
                     Ok(mut e) => {
                         if kind == Kind::X264 && !why.is_empty() {
                             e.notes.push(format!("No encoder of a graphics card works: {}", why.join(", ")));
                         }
                         return Ok(e);
                     }
-                    Err(e) if second || kind == Kind::X264 => why.push(format!("{} ({e})", kind.name())),
+                    Err(e) if last || kind == Kind::X264 => why.push(format!("{} ({e})", kind.name())),
+                    Err(e) if there && second => crate::log::note(format!("NVENC does not take pictures from its own card: {e}")),
                     Err(_) => {}
                 }
                 if kind == Kind::X264 {
@@ -110,7 +117,8 @@ impl Encoder {
         Err(Error::other(format!("no H.264 encoder works: {}", why.join(", "))))
     }
 
-    fn open(kind: &Kind, second: bool, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn open(kind: &Kind, cuda: Option<&Cuda>, second: bool, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
         let mut c = av::Coder::encoder(match kind {
             Kind::Nvenc => "h264_nvenc",
             Kind::Vaapi(_) => "h264_vaapi",
@@ -181,19 +189,32 @@ impl Encoder {
                 o.push(("crf", quant(q)));
             }
         }
+        let there = match cuda {
+            Some(x) => {
+                let pool = av::Buffer::pool(&x.device, w, h, 0)?;
+                c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_CUDA;
+                c.hw_frames_ctx = pool.share();
+                Some(pool)
+            }
+            None => None,
+        };
         let refused = c.open(&o)?;
         crate::stamp("encoder opened and set");
-        let sample = || av::Frame::nv12(w, h).map(Rc::new);
+        let sample = || match &there {
+            Some(pool) => av::Frame::on_card(pool),
+            None => av::Frame::nv12(w, h),
+        }.map(Rc::new);
         Ok(Encoder {
             coder: c,
             packet: av::Packet::new()?,
             on_card,
             samples: [sample()?, sample()?],
+            there: there.is_some(),
             last: None,
             pending: 0,
             frame_time: 10_000_000 / fps as i64,
             can_force: true,
-            name: kind.name(),
+            name: kind.name() + if there.is_some() { ", straight from the card" } else { "" },
             notes: refused.iter().map(|o| format!("encoder does not know {o}")).collect(),
         })
     }
@@ -202,7 +223,7 @@ impl Encoder {
     pub fn alloc_frame(&mut self, _sink: &mut dyn FnMut(&[u8], i64)) -> Result<(Sample, Picture)> {
         let used = self.last.as_ref().is_some_and(|l| Rc::ptr_eq(l, &self.samples[0]));
         let f = self.samples[used as usize].clone();
-        let p = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w: f.width as usize, h: f.height as usize };
+        let p = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w: f.width as usize, h: f.height as usize, card: self.there };
         Ok((f, p))
     }
 
@@ -292,7 +313,7 @@ mod tests {
         let want = std::env::var("OPENCLIP_ENCODER").unwrap_or_default();
         let mut worked = 0;
         for kind in Kind::list(&want, av::cards()) {
-            let open = |second| Encoder::open(&kind, second, 640, 360, 60, RateControl::PeakVbr(3_000_000, 4_500_000), 120);
+            let open = |second| Encoder::open(&kind, None, second, 640, 360, 60, RateControl::PeakVbr(3_000_000, 4_500_000), 120);
             let mut enc = match open(false).or_else(|_| open(true)) {
                 Ok(e) => e,
                 Err(e) => {
@@ -366,7 +387,7 @@ mod tests {
             assert!(wrong.is_empty(), "{}: frames {wrong:?}", kind.name());
             // The picture is the one that went in. After the frames with new numbers this shows that nothing broke.
             let mut own = vec![0u8; 640 * 540];
-            draw(&Picture { y: own.as_mut_ptr(), uv: unsafe { own.as_mut_ptr().add(640 * 360) }, strides: (640, 640), w: 640, h: 360 }, 83);
+            draw(&Picture { y: own.as_mut_ptr(), uv: unsafe { own.as_mut_ptr().add(640 * 360) }, strides: (640, 640), w: 640, h: 360, card: false }, 83);
             let e: f64 = seen[89].iter().zip(&own).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / (640.0 * 360.0);
             println!("{}: works with repeat frames, mean error {:.1}", kind.name(), e.sqrt());
             assert!(e.sqrt() < 6.0);

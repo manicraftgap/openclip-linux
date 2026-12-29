@@ -3,14 +3,14 @@
 The port for Wayland, PipeWire and `xdg-desktop-portal`. Made for NixOS with Hyprland, from OpenClip 0.3.0 (commit
 `8a46223`). The Windows version stays in the same files. There are two programs:
 
-* **`openclip`**, the recorder: the replay, clips, recordings from start to stop, desktop sound and microphone with their own
-  tracks, the command line for key bindings, the tray icon, popups, restart after faults, and rescue of a recording after a
+* **`openclip`**, the recorder: the replay, clips, recordings from start to stop, game, voice chat and microphone with their
+  own tracks, the command line for key bindings, the tray icon, popups, restart after faults, and rescue of a recording after a
   crash.
 * **`openclip-ui`**, the window: the library with search, sort, favorites, names, delete and undo, the settings, and the state
   of the recorder with its orders. The viewer and the editor play the clips with their sound, the editor saves cuts, and
   "Copy for Discord" makes a file below the limit of Discord and puts it into the clipboard.
 
-Not yet: a track for the voice chat, the Discord status.
+Not yet: the Discord status.
 
 ## Start
 
@@ -104,11 +104,14 @@ different from the original lines:
 | `plan.rs` | `share.rs` | The size and the bitrates of a copy for Discord |
 | `os/windows.rs` | several | The small system calls from the middle of portable code |
 
-New for Linux, in `src/linux/` and `src/os/linux.rs`, about 3 800 lines and 700 lines of tests:
+New for Linux, in `src/linux/` and `src/os/linux.rs`, about 5 000 lines and 1 000 lines of tests:
 
 | File | In place of | How |
 | --- | --- | --- |
-| `portal.rs`, `capture.rs`, `pw.rs` | DXGI duplication, `screens.rs` | ScreenCast portal, PipeWire stream in RAM |
+| `portal.rs`, `capture.rs`, `pw.rs` | DXGI duplication, `screens.rs` | ScreenCast portal, PipeWire stream: DMA-BUF, else RAM |
+| `card.rs` | `convert.hlsl`, the video processor | EGL and OpenGL without a window: the same BT.709 numbers on the graphics card |
+| `cuda.rs` | The Direct3D texture of the encoder | From OpenGL to NVENC on an NVIDIA card, not through RAM |
+| `wires.rs` | The search for a voice chat program | The programs that play, from the registry of PipeWire |
 | `nv12.rs` | `convert.hlsl` and its `.cso` files | The same BT.709 numbers, AVX2 with a plain way beside it |
 | `encoder.rs`, `av.rs` | Media Foundation H.264 | libavcodec: NVENC, VA-API, x264 |
 | `audio.rs` | WASAPI, Media Foundation AAC | PipeWire streams, AAC of libavcodec |
@@ -202,6 +205,8 @@ clip of 15 s. Most of this waits for the sound of the last moment. No `evdev`, n
   recorder has the same 50 crates and links the same libraries as without the window.
 * The window links libxkbcommon too, and nothing else is new: `smithay-client-toolkit` speaks Wayland in pure Rust. It has
   5.5 MB, with its own profile `gui`, because it draws on the processor and needs fast code more than a small file.
+* The recorder links libEGL, so `libglvnd` is in `commonBuildInputs`. OpenGL itself and `libcuda.so.1` come from the driver
+  when the program runs. There is no new crate.
 * The wrappers add only `xdg-utils`, and for the window the recorder. FFmpeg and libva of nixpkgs
   look for the drivers in `/run/opengl-driver` by themselves. This needs `hardware.graphics.enable = true`.
 * FFmpeg of nixpkgs is GPL because of x264. Who gives the finished program to others must follow that licence too.
@@ -214,7 +219,7 @@ On Ubuntu 24.04 without a graphics card, with a complete session: sway 1.9 witho
 `xdg-desktop-portal-wlr` 0.9 with two lines changed so that it works without DMA-BUF, WirePlumber 0.4.17, mako. Once with
 PipeWire 1.0.5 and FFmpeg 6.1, and once with PipeWire 1.6.12 and FFmpeg 9.1, the versions of nixos-unstable.
 
-* The recorder: 63 tests, also without network, home folder and session, as in the sandbox of Nix.
+* The recorder: 70 tests, also without network, home folder and session, as in the sandbox of Nix.
 * 18 checks of the command line with real clips: `ffprobe`, all frames decode, one frame for each 1/60 s.
 * Sound and picture: a program flashes and clicks, and writes down when both really happened. The clips were off by 4 to 22 ms.
   One frame has 17 ms.
@@ -231,7 +236,7 @@ PipeWire 1.0.5 and FFmpeg 6.1, and once with PipeWire 1.6.12 and FFmpeg 9.1, the
 ### Not checked
 
 * **`nix build` itself.** The place of the test had no way to `cache.nixos.org`.
-* **NVENC and VA-API.** Their settings are checked against the source of FFmpeg 9.1 only.
+* **NVENC and VA-API** on a real card, and a DMA-BUF of a real driver: see phase 3.
 * **Hyprland and its portal.** The code follows the source of Hyprland 0.57.2 and `xdg-desktop-portal-hyprland` 1.5.0. The names
   of games were tested with a stand-in for Hyprland's socket.
 * **4K at 60 fps.** The colours alone need about 7 ms here. HDR is not handled.
@@ -268,7 +273,7 @@ A program of its own, `openclip-ui`. It uses the same `ui.rs` as Windows, so it 
 | File | Lines | State | What |
 | --- | --: | --- | --- |
 | `Cargo.toml` | 102 | +23 | Feature, optional crates, second program, profile `gui` |
-| `flake.nix` | 193 | new | Packages `openclip`, `openclip-ui` and `default`, a shell, and the NixOS module. Playback needed no change there |
+| `flake.nix` | 196 | new | Packages `openclip`, `openclip-ui` and `default`, a shell, and the NixOS module. Playback needed no change there |
 | `ui.rs` | 7151 | +535 −839 | What named Windows went to `ui/shell.rs`. New: what both windows do with the mouse, the keys and time |
 | `ui/shell.rs` | 713 | moved | The window procedure, the keys and the text field of Windows |
 | `look.rs` | 322 | moved | Colours, shadows, glass and the reader for icons, from `gfx.rs` |
@@ -310,11 +315,11 @@ gets a smaller layout, down to 40 %.
 The compositor makes it larger or smaller, and no picture of the video goes through `paint.rs`. Three things are different from
 the first plan:
 
-* The pictures are `XRGB8888` and not NV12. Hyprland takes only RGB from shared memory. NV12 needs DMA-BUF, so it comes with
-  phase 3, and VA-API for the player too. Until then the processor decodes: H.264 with 1080 lines and 60 fps needs 15 to 36 % of
+* The pictures are `ARGB8888` and not NV12. Hyprland takes only RGB from shared memory. The processor decodes: H.264 with 1080 lines and 60 fps needs 15 to 36 % of
   one slow core, the colours included.
 * The surface is up to 48 points larger than the hole on each side. Hyprland makes round corners on each surface of a window,
-  and without this border the desktop would be visible in the corners of the video.
+  and without this border the desktop would be visible in the corners of the video. The border is clear, and the first two
+  points of it have the colour of the edge.
 * A compositor without `wl_subcompositor` or `wp_viewporter` gets the video drawn into the window. This needs much more of the
   processor. `OPENCLIP_NO_SUBSURFACE=1` does the same, to find out if a fault comes from there.
 
@@ -371,15 +376,58 @@ The recorder and the steps 1 to 3 also ran on a PC with NixOS and Hyprland.
 keys. A Discord from Flatpak may not see the file, because its sandbox hides `~/.cache`. The test compositor (wlroots 0.17
 without a graphics card) moves a scaled surface by some points. This fault is its own, and was corrected there for the tests.
 
-### Phase 3: pictures without a copy, and the voice chat
+### Phase 3: pictures that stay on the card, and the voice chat
 
-This does not need phase 2. With a screen of more than 60 Hz, or with 4K, do it first.
+**Why the clips were not smooth.** Two causes, both worse with fast motion, because the card is busy then:
 
-* **Pictures without a copy.** Offer DMA-BUF with modifiers in `capture.rs`, import them with VA-API, and let `scale_vaapi` make
-  NV12 with BT.709. For NVENC: import with Vulkan or EGL and give them to CUDA. Then `convert` gets a surface in place of a
-  pointer, and `encoder.rs` leaves out its upload.
-  This is for the motion too. The portal of Hyprland waits 6 ms or longer after each copy. Calculated from its source, a screen
-  with 60 Hz gives all its pictures. One with 120 Hz gives 120 per second when a copy needs 0.3 ms, but only 80, with uneven
-  distances, when it needs 2 ms. So motion can shake a little on fast screens today.
-* **Track for the voice chat.** Capture the stream of Discord by its node in PipeWire and put it into lane 1, which is there
-  already. The game is then the sum of all other streams.
+* *The queue of the recorder.* Each picture waits as long as the slowest one of the last minute needed. With PipeWire 1.6 and the
+  portal of Hyprland there are only 4 buffers, so one picture could wait. When the wait was longer than the time to the next
+  picture, each new one pushed out the one before it, always just before its time. A test with these versions gave 200 new
+  pictures for 600 frames. Now the recorder asks for more buffers, and the wait becomes shorter when pictures pile up. The same
+  test gives 600 of 600. `no_picture_waits_for_nothing` checks it for each number of buffers.
+* *The copy to RAM.* For it Hyprland stops everything until the card has given all bytes of the screen, 16 MB with 2560 x 1600.
+  With a DMA-BUF the compositor only gives the card one more small job.
+
+**The way of a picture.** `capture.rs` offers DMA-BUFs in all forms that the cards can read, and RAM as the last choice.
+`card.rs` makes a texture of the picture, and NV12 in the size of the clip. Then there are two ways:
+
+* The screen is on an NVIDIA card: CUDA copies the NV12 picture into the encoder. Nothing goes through RAM.
+* Else, for example on a laptop where Hyprland runs on the card inside of the processor: only the small NV12 picture goes through
+  RAM to the encoder. This is also the way for VA-API.
+
+At the start the recorder converts one picture in both ways and compares them. When a step fails, also later, it goes on with the
+next way, at the end with RAM as before. `openclip --status` says which one it is:
+
+| `encoder` | `conversion` | |
+| --- | --- | --- |
+| `NVENC, straight from the card` | `graphics card (…)` | Nothing goes through RAM |
+| `NVENC` or `VA-API (…)` | `graphics card (…)` | Only the NV12 picture does |
+| any | `processor (…), pictures in RAM` | As before phase 3. The log has the reason, or the compositor chose it |
+
+`OPENCLIP_DMABUF=0` turns the way over the card off, to find out if a fault comes from there.
+
+The portal of Hyprland waits at least 6 ms after each picture. On fast screens it gets a wish for 1.5 times the frames: then a
+screen with 120 or 240 Hz has even motion. With 165 Hz the distances are still 12 and 24 ms in turn, and only the portal could
+change that.
+
+**The voice chat.** The mix does not change: it is the sound of the output. While Discord, Vesktop, TeamSpeak, Mumble or a
+similar program plays (the list is in `wires.rs`), its streams also go to the track "Voice", and all others to "Game". The editor
+shows a slider for each one. This is right behind an equalizer such as EasyEffects too. When the voice chat plays on another
+device than the game, for example a headset, it is in the mix now. If a device is chosen in the settings, only that one counts.
+
+**The edges in the window.** A clip smaller than its place had a dark first line and column: the video surface has a border, and
+the compositor mixed it in. With `opacity` below 1 the border was visible as a frame below the title. And the strips beside a
+16:10 clip showed the clip again, stretched. The border is clear now, all four edges go on, and the strips are black. The
+recording itself was right: at 2560 x 1600, each pixel of the edge is at most 1 of 255 from the exact number.
+
+**Checked** here, without a graphics card:
+
+* The conversion against `nv12.rs`: sizes, bars, turned screens, 10 bits, parts of a picture. At most 1 of 255 apart.
+* The offers and steps of the portal, with a program that has the code of `xdg-desktop-portal-hyprland` 1.5.0 for them. Mesa's
+  software driver takes normal memory for a DMA-BUF. Each way in which it can fail ends in a good recording.
+* The way to NVENC, with stand-ins for `libcuda.so.1` and `libnvidia-encode.so.1`, made from NVIDIA's headers. They stop the
+  program after a wrong order of calls.
+* The voice chat, live, with PipeWire 1.0 and 1.6, and WirePlumber 0.4 and 0.5: the same device, another one, an equalizer. The
+  tracks "Game" and the mix are at most 0.5 ms apart.
+
+**Not checked:** a real NVIDIA, AMD or Intel driver, Hyprland itself, and the names that Discord gives its streams today.
