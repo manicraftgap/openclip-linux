@@ -49,6 +49,7 @@ pub(super) const TRASH: &str = "recycle bin";
 pub(super) const CANNOT_PLAY: &str = "Windows cannot play this file";
 
 /// The sound device that the user did not choose, and one that is gone.
+pub(super) const NO_SOUND: &str = "Copied without sound: Windows cannot read the sound of this clip";
 pub(super) const AUTO_DEVICE: &str = "Same as Windows";
 pub(super) const GONE_DEVICE: &str = "Not connected, same as Windows";
 
@@ -230,6 +231,11 @@ pub(super) unsafe fn edit_text(e: Win) -> String {
     String::from_utf16_lossy(&b[..n as usize])
 }
 
+/// The text as the window draws it, its selection, and the letters of an input method in it. Windows shows those by itself.
+pub(super) unsafe fn edit_view(e: Win) -> (String, (u32, u32), (u32, u32)) {
+    (edit_text(e), edit_selection(e), (0, 0))
+}
+
 pub(super) unsafe fn edit_set(e: Win, text: &str) {
     let t = wide(text);
     let _ = SetWindowTextW(e, PCWSTR(t.as_ptr()));
@@ -279,11 +285,6 @@ pub(super) unsafe fn rec_order(o: Order) {
         Order::Reload => (WM_APP_RELOAD, 0),
     };
     let _ = PostMessageW(t, what, WPARAM(value), LPARAM(0));
-}
-
-/// All is here on Windows.
-pub(super) fn not_yet(_: &Act) -> Option<&'static str> {
-    None
 }
 
 // ---------------------------------------------------------------- messages

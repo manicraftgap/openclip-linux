@@ -28,6 +28,14 @@ pub fn check(what: &str, r: i32) -> Result<i32> {
     Err(Error::other(format!("{what}: {}", unsafe { CStr::from_ptr(text.as_ptr()) }.to_string_lossy())))
 }
 
+/// The graphics cards of this PC.
+pub fn cards() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir("/dev/dri").into_iter().flatten().flatten().map(|e| e.path().to_string_lossy().into_owned()).collect();
+    v.retain(|p| p.starts_with("/dev/dri/renderD"));
+    v.sort();
+    v
+}
+
 fn some<T>(p: *mut T) -> Result<*mut T> {
     if p.is_null() { Err(std::io::ErrorKind::OutOfMemory.into()) } else { Ok(p) }
 }

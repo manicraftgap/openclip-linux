@@ -5,7 +5,6 @@
 //! Is it a game? As on Windows, only a sure sign counts: Steam started it, or the program itself says so.
 
 use super::*;
-use std::os::unix::net::UnixStream;
 
 /// The window in front, as Hyprland describes it.
 #[derive(Default, Debug, PartialEq)]
@@ -52,14 +51,7 @@ fn read_front(json: &str) -> Option<Front> {
 }
 
 fn front() -> Option<Front> {
-    use std::io::Write;
-    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("hypr").join(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?);
-    let mut s = UnixStream::connect(dir.join(".socket.sock")).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-    s.write_all(b"j/activewindow").ok()?;
-    let mut t = vec![];
-    s.read_to_end(&mut t).ok()?;
-    read_front(&String::from_utf8_lossy(&t))
+    read_front(&crate::ask::hyprland("j/activewindow")?)
 }
 
 /// The number that Steam gives to a game when it starts it. It stays with all processes of the game, also under Proton.

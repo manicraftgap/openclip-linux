@@ -9,12 +9,15 @@
 
 #[path = "film.rs"]
 mod film;
+#[path = "ime.rs"]
+mod ime;
 
 use super::*;
 use crate::field::{Field as Letters, To};
 use crate::os::Waker;
 use crate::paint::{joined, Px};
 use smithay_client_toolkit as sctk;
+use sctk::activation::{ActivationHandler, ActivationState, RequestData};
 use sctk::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use sctk::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
@@ -62,6 +65,7 @@ pub(super) fn size_of(p: &Player) -> Option<(u32, u32)> {
 /// Where deleted clips go.
 pub(super) const TRASH: &str = "trash";
 pub(super) const CANNOT_PLAY: &str = "OpenClip cannot show this file";
+pub(super) const NO_SOUND: &str = "Copied without sound: FFmpeg cannot read the sound of this clip";
 pub(super) const AUTO_DEVICE: &str = "Same as the desktop";
 pub(super) const GONE_DEVICE: &str = "Not connected, same as the desktop";
 
@@ -145,6 +149,8 @@ struct Sys {
     held: Cell<(bool, bool, bool)>,
     orders: RefCell<Vec<Do>>,
     letters: RefCell<Letters>,
+    /// Each open text field has its own number.
+    field_nr: Cell<u32>,
     /// The last answer of the recorder. None: it does not run.
     recorder: RefCell<Option<HashMap<String, String>>>,
 }
@@ -163,9 +169,11 @@ struct News {
     /// For `recorder_event`.
     recorder: Vec<usize>,
     pasted: Option<String>,
+    /// Another start wants the window in front, with the permission of the desktop for that, or an empty text.
+    show: Option<String>,
 }
 
-static NEWS: Mutex<News> = Mutex::new(News { player: false, worker: false, recorder: vec![], pasted: None });
+static NEWS: Mutex<News> = Mutex::new(News { player: false, worker: false, recorder: vec![], pasted: None, show: None });
 static WAKER: OnceLock<Waker> = OnceLock::new();
 
 fn news(f: impl FnOnce(&mut News)) {
@@ -223,14 +231,6 @@ pub(super) fn autostart_is_on() -> bool {
 }
 
 pub(super) fn set_autostart(_: bool) {}
-
-/// What the window for Linux does not have yet.
-pub(super) fn not_yet(a: &Act) -> Option<&'static str> {
-    match a {
-        Act::Discord(_) => Some("Copies for Discord come with a later version of this window"),
-        _ => None,
-    }
-}
 
 pub(super) unsafe fn is_max(_: Win) -> bool {
     SYS.with(|s| s.max.get())
@@ -334,7 +334,10 @@ pub(super) unsafe fn open_folder(_: Win, p: &Path) {
 // ---------------------------------------------------------------- the text field
 
 pub(super) unsafe fn edit_open(w: Win, text: &str, most: usize, _: (i32, i32, i32, i32)) -> Option<Win> {
-    SYS.with(|s| s.letters.replace(Letters::new(text, most)));
+    SYS.with(|s| {
+        s.letters.replace(Letters::new(text, most));
+        s.field_nr.set(s.field_nr.get() + 1);
+    });
     Some(w)
 }
 
@@ -342,9 +345,10 @@ pub(super) unsafe fn edit_select(_: Win, from: u32, to: u32) {
     SYS.with(|s| s.letters.borrow_mut().select(from, to));
 }
 
-pub(super) unsafe fn edit_selection(_: Win) -> (u32, u32) {
-    let (a, b) = SYS.with(|s| s.letters.borrow().selection());
-    (a as u32, b as u32)
+/// The text as the window draws it, its selection, and the letters of an input method in it.
+pub(super) unsafe fn edit_view(_: Win) -> (String, (u32, u32), (u32, u32)) {
+    let v = SYS.with(|s| s.letters.borrow().view());
+    (v.text, (v.sel.0 as u32, v.sel.1 as u32), (v.draft.0 as u32, v.draft.1 as u32))
 }
 
 pub(super) unsafe fn edit_text(_: Win) -> String {
@@ -366,16 +370,15 @@ pub(super) unsafe fn blink_time() -> Option<u32> {
 /// It answers at once. When it does not, for example while it changes the screen, the last answer stays.
 const PATIENCE: Duration = Duration::from_millis(300);
 
-/// Start the recorder. It is next to this program, or somewhere in `PATH`.
+/// Start the recorder.
 pub(super) fn open_window(args: &[String]) {
-    let near = std::env::current_exe().ok().map(|p| p.with_file_name("openclip")).filter(|p| p.is_file());
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let r = Command::new(near.unwrap_or("openclip".into())).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn();
-    match r {
-        // It can end before this window, and somebody must take its result.
-        Ok(mut c) => drop(std::thread::spawn(move || c.wait())),
-        Err(e) => crate::log::fault(format!("The recorder does not start: {e}")),
+    let mut c = std::process::Command::new(crate::ask::find("openclip", "").unwrap_or("openclip".into()));
+    // Its menu in the bar can open this window again.
+    if let Some(p) = crate::ask::find("openclip-ui", "") {
+        c.env("OPENCLIP_UI", p);
+    }
+    if let Err(e) = crate::ask::start(c.args(args).env_remove("XDG_ACTIVATION_TOKEN")) {
+        crate::log::fault(format!("The recorder does not start: {e}"));
     }
 }
 
@@ -569,6 +572,8 @@ struct Shell {
 
     clipboard: Option<DataDeviceManagerState>,
     device: Option<DataDevice>,
+    ime: Option<ime::Ime>,
+    activation: Option<ActivationState>,
     copied: Option<(CopyPasteSource, Vec<(&'static str, String)>)>,
     dragged: Option<(DragSource, Vec<(&'static str, String)>)>,
 }
@@ -711,6 +716,9 @@ impl Shell {
     unsafe fn press(&mut self, button: u32, serial: u32) {
         let ui = ui();
         self.serial = serial;
+        if ime::settle() {
+            self.ime.iter_mut().for_each(|i| i.reset());
+        }
         let (x, y) = self.at;
         match button {
             // Left
@@ -815,10 +823,38 @@ impl Shell {
         });
     }
 
+    /// Bring the window to the front.
+    fn to_front(&self, token: String, qh: &QueueHandle<Shell>) {
+        // Hyprland only marks a window that asks for this, if the user did not set `misc:focus_on_activate`. But the user asked
+        // for this window. The first form is for the settings in Lua, the second one for those before.
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            std::thread::spawn(|| {
+                let forms = ["dispatch hl.dsp.focus({ window = \"class:^(openclip-ui)$\" })", "dispatch focuswindow class:^(openclip-ui)$"];
+                if !forms.iter().any(|f| crate::ask::hyprland(f).is_some_and(|t| t.starts_with("ok"))) {
+                    crate::log::note("Hyprland does not bring the window to the front".to_string());
+                }
+            });
+            return;
+        }
+        let Some(a) = &self.activation else { return };
+        let surface = self.window.wl_surface();
+        if token.is_empty() {
+            // Without the permission of the program in front, most desktops only mark the window. The last key or click in this
+            // window is no permission: it is old, and sway refuses the wish completely then.
+            let own = RequestData { app_id: Some("openclip-ui".into()), seat_and_serial: None, surface: None, udata: () };
+            a.request_token(qh, own);
+        } else {
+            a.activate::<Shell>(surface, token);
+        }
+    }
+
     /// Timers, held keys and the news of the threads.
-    unsafe fn work(&mut self) {
+    unsafe fn work(&mut self, qh: &QueueHandle<Shell>) {
         let ui = ui();
         let n = std::mem::take(&mut *NEWS.lock().unwrap());
+        if let Some(t) = n.show {
+            self.to_front(t, qh);
+        }
         n.recorder.into_iter().for_each(|w| ui.recorder_event(w));
         if n.worker {
             ui.worker_results();
@@ -859,14 +895,48 @@ impl Shell {
     }
 }
 
+/// The socket for a second start of this program.
+fn socket() -> PathBuf {
+    crate::os::runtime_file("openclip-ui.sock")
+}
+
+/// Wait for other starts of this program. They only want this window in front.
+fn listen() -> std::io::Result<()> {
+    use std::io::BufRead;
+    let _ = std::fs::remove_file(socket());
+    let l = std::os::unix::net::UnixListener::bind(socket())?;
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut q = String::new();
+            if std::io::BufReader::new((&s).take(1000)).read_line(&mut q).is_ok() {
+                if let Some(t) = q.trim().strip_prefix("show") {
+                    news(|n| n.show = Some(t.trim().into()));
+                    let _ = s.write_all(b"ok\n");
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Open the window, and stay until the user closes it. Returns the exit code.
 pub fn run() -> i32 {
-    crate::log::open("window");
+    // For this window alone, not for the programs that it starts. Safe: there is no other thread yet.
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
+    unsafe { std::env::remove_var("XDG_ACTIVATION_TOKEN") };
     // Two windows would write the same settings.
-    let _only = match crate::os::lock_file(&crate::os::runtime_file("openclip-ui.lock")) {
+    let only = match crate::os::lock_file(&crate::os::runtime_file("openclip-ui.lock")) {
         Ok(f) => f,
         Err(e) if crate::os::is_in_use(&e) => {
-            eprintln!("openclip-ui: the window is open already");
+            // The first one can be at its own start.
+            for _ in 0..20 {
+                if let Some(Ok(_)) = crate::ask::ask_at(&socket(), &format!("show {token}"), Some(Duration::from_secs(2))) {
+                    return 0;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("openclip-ui: the window is open already, and it does not answer");
             return 1;
         }
         Err(e) => {
@@ -874,7 +944,11 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let r = open();
+    crate::log::open("window");
+    if let Err(e) = listen() {
+        crate::log::note(format!("No socket for the window: {e}"));
+    }
+    let r = open(only, token);
     if let Err(e) = &r {
         eprintln!("openclip-ui: {e}");
         crate::log::fault(format!("The window does not open: {e}"));
@@ -883,7 +957,8 @@ pub fn run() -> i32 {
     r.is_err() as i32
 }
 
-fn open() -> Result<(), Box<dyn std::error::Error>> {
+/// `only`: the mark that there is one window. `token`: the permission to come to the front, if this start has one.
+fn open(only: std::fs::File, token: String) -> Result<(), Box<dyn std::error::Error>> {
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland desktop here: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<Shell>(&conn)?;
     let qh = queue.handle();
@@ -943,6 +1018,8 @@ fn open() -> Result<(), Box<dyn std::error::Error>> {
         key: None,
         clipboard: DataDeviceManagerState::bind(&globals, &qh).ok(),
         device: None,
+        ime: ime::Ime::new(&globals, &qh),
+        activation: ActivationState::bind(&globals, &qh).ok(),
         copied: None,
         dragged: None,
     };
@@ -951,9 +1028,42 @@ fn open() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         ui().refresh();
         timer(1, 1, 1000);
-        run_loop(&conn, &mut queue, &qh, &mut sh)?;
+        if let (Some(a), false) = (&sh.activation, token.is_empty()) {
+            a.activate::<Shell>(sh.window.wl_surface(), token);
+        }
+        let r = run_loop(&conn, &mut queue, &qh, &mut sh);
+        let _ = std::fs::remove_file(socket());
+        r?;
         // Threads of the player end with it.
         ui().player = None;
+        stay(&mut queue, &mut sh, only)
+    }
+}
+
+/// On Wayland the clipboard is in the program that copied something, and a copy for Discord must still be there when the window
+/// is closed. So the program stays without a window until somebody copies something else. A new start opens a new window.
+unsafe fn stay(queue: &mut EventQueue<Shell>, sh: &mut Shell, only: std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
+    if sh.copied.is_none() {
+        return Ok(());
+    }
+    sh.film = None;
+    sh.window.wl_surface().attach(None, 0, 0);
+    sh.window.commit();
+    sh.pointer = None;
+    if let Some(k) = sh.keyboard.take() {
+        k.release();
+    }
+    queue.roundtrip(sh)?;
+    drop(only);
+    // This needs no pictures any more.
+    sh.buffers.clear();
+    sh.pool = SlotPool::new(4096, &sh.shm)?;
+    let ui = ui();
+    (ui.surf, ui.last_pic) = (None, None);
+    ui.imgs.clear();
+    crate::os::trim_memory();
+    while sh.copied.is_some() {
+        queue.blocking_dispatch(sh)?;
     }
     Ok(())
 }
@@ -963,7 +1073,7 @@ unsafe fn run_loop(conn: &Connection, queue: &mut EventQueue<Shell>, qh: &QueueH
     let wake = WAKER.get().unwrap().fd();
     loop {
         queue.dispatch_pending(sh)?;
-        sh.work();
+        sh.work(qh);
         if sh.film(qh) && !ui().playing() {
             ui().player_event();
         }
@@ -981,6 +1091,8 @@ unsafe fn run_loop(conn: &Connection, queue: &mut EventQueue<Shell>, qh: &QueueH
                 sh.film_end();
             }
         }
+        let k = ui().scale / sh.dense as f32;
+        sh.ime.iter_mut().for_each(|i| i.tell(k));
         // A picture can ask for more: then there is no time to sleep.
         let more = sh.ready && !sh.waits && SYS.with(|s| s.dirty.get()) || SYS.with(|s| !s.orders.borrow().is_empty());
         let _ = conn.flush();
@@ -1096,6 +1208,7 @@ impl KeyboardHandler for Shell {
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: &WlSurface, _: u32) {
         self.key = None;
         SYS.with(|s| s.held.set(Default::default()));
+        ime::settle();
         // As on Windows: a field without the keys takes what is in it.
         unsafe { ui().close_field(true) };
     }
@@ -1134,6 +1247,7 @@ impl SeatHandler for Shell {
         if self.seat.is_none() {
             self.device = self.clipboard.as_ref().map(|c| c.get_data_device(qh, &seat));
             self.seat = Some(seat.clone());
+            self.ime.iter_mut().for_each(|i| i.seat(Some(&seat), qh));
         }
         if c == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
@@ -1150,8 +1264,10 @@ impl SeatHandler for Shell {
             _ => {}
         }
     }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, s: WlSeat) {
-        self.seat.take_if(|x| *x == s);
+    fn remove_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, s: WlSeat) {
+        if self.seat.take_if(|x| *x == s).is_some() {
+            self.ime.iter_mut().for_each(|i| i.seat(None, qh));
+        }
     }
 }
 
@@ -1203,6 +1319,15 @@ impl OutputHandler for Shell {
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ActivationHandler for Shell {
+    type RequestUdata = ();
+    fn new_token(&mut self, token: String, _: &RequestData<()>) {
+        if let Some(a) = &self.activation {
+            a.activate::<Shell>(self.window.wl_surface(), token);
+        }
+    }
 }
 
 impl ShmHandler for Shell {

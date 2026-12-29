@@ -136,6 +136,8 @@ struct Ink {
     /// The selection, and the end of it that moves.
     sel: (u32, u32),
     caret: u32,
+    /// The letters that an input method shows before the user takes them.
+    draft: (u32, u32),
     /// Letters that are out of view at the left side, in pixels.
     scroll: f32,
     /// The caret blinks. This is its state.
@@ -2178,7 +2180,6 @@ impl Ui {
                     key("Edit", icons::SCISSORS, Act::Edit(p.clone()), "E"),
                     key("Rename", icons::PENCIL, Act::Rename(p.clone()), "R"),
                     key("Copy", icons::COPY, Act::Copy(p.clone()), "C"),
-                    #[cfg(windows)]
                     key("Copy for Discord", icons::BRAND_DISCORD, Act::Discord(p.clone()), "P"),
                     key("Show in folder", icons::FOLDER, Act::Show(p.clone()), "O"),
                     key("Delete", icons::TRASH, Act::Delete(p.clone()), "D"),
@@ -3075,6 +3076,10 @@ impl Ui {
             c.text(hint, r(b.x, b.y - 0.5, b.w, b.h), size, bold, if middle { Al::C } else { Al::L }, SUB);
         }
         c.text(&words, r(x, b.y - 0.5, width + 4.0, b.h), size, bold, Al::L, TEXT);
+        if self.ink.draft.0 < self.ink.draft.1 {
+            let (l, rr) = (at(self.ink.draft.0), at(self.ink.draft.1));
+            c.fill(r(x + l, mid + 8.0, rr - l, 1.0), 0.0, TEXT);
+        }
         c.text(unit, r(x + width, b.y - 0.5, more + 4.0, b.h), size, bold, Al::L, SUB);
         let shine = self.mo.to(("inkblink", f), 1.0, !self.ink.off as u32 as f32, 45.0) * (1.0 - on);
         let cx = self.mo.px(("inkcaret", f), caret, 12.0);
@@ -3285,7 +3290,7 @@ impl Ui {
             (0, "Video", &[(icons::GAUGE, "Preset"), (icons::DEVICE_DESKTOP, "Resolution"), (icons::MOVIE, "Frame rate"), (icons::SPARKLES, "Quality"), (icons::STACK_2, "Replay")]),
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
-            (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
+            (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
             (1, "Program", &[(icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
         ];
         #[cfg(windows)]
@@ -3861,7 +3866,7 @@ impl Ui {
                         // The icon in the editor shows it. Everywhere else a message does.
                         if lost {
                             show = true;
-                            self.say("Copied without sound: Windows cannot read the sound of this clip");
+                            self.say(NO_SOUND);
                         } else if self.view.page != Page::Editor || self.view.clip.as_ref() != Some(&old) || self.full.is_some() {
                             self.say("Copied for Discord");
                         }
@@ -4143,11 +4148,11 @@ impl Ui {
     /// Take the text and the selection from the field of the system.
     unsafe fn read_field(&mut self) {
         let Some((e, f)) = self.field else { return };
-        let text: Vec<u16> = edit_text(e).encode_utf16().collect();
-        let mut s = edit_selection(e);
+        let (text, mut s, draft) = edit_view(e);
+        let text: Vec<u16> = text.encode_utf16().collect();
         let n = text.len() as u32;
         s = (s.0.min(n), s.1.min(n));
-        if text == self.ink.text && s == self.ink.sel {
+        if text == self.ink.text && s == self.ink.sel && draft == self.ink.draft {
             return;
         }
         // The field does not tell which end moves. It is the one that is new.
@@ -4158,7 +4163,7 @@ impl Ui {
                 self.ink.seconds = v;
             }
         }
-        (self.ink.text, self.ink.sel, self.ink.off) = (text, s, false);
+        (self.ink.text, self.ink.sel, self.ink.draft, self.ink.off) = (text, s, draft, false);
         if let Some(blink) = blink_time() {
             // The caret stays on while the user types.
             timer(self.hwnd, 4, blink);
@@ -4365,12 +4370,6 @@ impl Ui {
     }
 
     unsafe fn act(&mut self, a: Act) {
-        // What this system does not have yet.
-        if let Some(t) = not_yet(&a) {
-            self.menu = None;
-            self.fail(t);
-            return self.redraw();
-        }
         // The menu with the sounds stays open: the user can change more than one.
         if !matches!(a, Act::PartOff(_) | Act::PartLevel(_)) {
             self.menu = None;

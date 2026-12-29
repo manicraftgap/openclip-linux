@@ -18,7 +18,7 @@ fn bad(t: &str) -> Error {
 }
 
 /// A name for a file that is only there for a moment. Two processes can work in the same folder.
-fn own_name(ext: &str) -> String {
+pub fn own_name(ext: &str) -> String {
     static NR: AtomicU32 = AtomicU32::new(0);
     format!("openclip-{}-{}.{ext}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed))
 }
@@ -173,7 +173,7 @@ fn bright(e: &Eyes) -> Vec<u8> {
 }
 
 /// Does the new clip show the same picture at `t` as the old one at `a + t`?
-fn same_picture(old: &Path, new: &Path, a: f64, t: f64) -> bool {
+pub fn same_picture(old: &Path, new: &Path, a: f64, t: f64) -> bool {
     let look = || -> Result<f64> {
         let (mut o, mut n) = (Eyes::open(old, true)?, Eyes::open(new, true)?);
         let i = o.clip.at(a + t + 0.004);
@@ -277,7 +277,7 @@ pub mod tests {
     }
 
     /// The numbers and times of all pictures that a player shows.
-    fn all(p: &Path) -> Vec<(usize, f64)> {
+    pub fn all(p: &Path) -> Vec<(usize, f64)> {
         let mut e = Eyes::open(p, true).unwrap();
         let i = e.clip.at(0.0);
         assert!(e.decode(i, &|| true).unwrap());
@@ -293,7 +293,7 @@ pub mod tests {
     }
 
     /// The moments when the sound gets loud, in seconds.
-    fn marks(p: &Path, len: f64) -> Vec<f64> {
+    pub fn marks(p: &Path, len: f64) -> Vec<f64> {
         let v = Ears::open(p, &|| true).unwrap().piece(0.0, len);
         let part = RATE as usize / 500 * 2;
         let l: Vec<bool> = v.chunks(part).map(|c| loudness(c) > 0.12).collect();
@@ -301,7 +301,7 @@ pub mod tests {
         (10..l.len().saturating_sub(10)).filter(|i| l[*i..i + 10].iter().filter(|x| **x).count() >= 8 && l[*i] && !l[i - 10..*i].contains(&true)).map(|i| i as f64 / 500.0).collect()
     }
 
-    fn done(p: &Path) {
+    pub fn done(p: &Path) {
         std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
     }
 

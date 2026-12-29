@@ -1025,9 +1025,18 @@ pub fn cut(src: &Path, out: &Path, a: f64, b: f64, how: &Sound, player: &dyn Fn(
 
 /// One file from the picture of `video` and the first sound track of `sound`.
 pub fn join(video: &Path, sound: Option<&Path>, out: &Path) -> io::Result<()> {
+    join_as(video, sound, out, &[])
+}
+
+/// The same. `order`: the place of each picture in time, when the encoder gave them in another order.
+pub fn join_as(video: &Path, sound: Option<&Path>, out: &Path, order: &[i64]) -> io::Result<()> {
     let mut f = File::open(video)?;
     let (ftyp, mut tracks) = index(&mut f)?;
     tracks.retain(|t| t.video);
+    // The time of some pictures is before the one of their data. As in a cut: `moov` knows that, and needs no edit list.
+    for (i, (s, o)) in tracks.iter_mut().flat_map(|t| &mut t.samples).zip(order).enumerate() {
+        s.shift = ((o - i as i64) * s.len as i64) as i32;
+    }
     let v = tracks.first().ok_or(bad("no video"))?;
     let end = v.samples.iter().map(|s| v.time(s) + s.len as f64 / v.scale as f64).fold(0.0, f64::max);
     if let Some(p) = sound {

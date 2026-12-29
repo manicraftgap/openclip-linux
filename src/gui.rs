@@ -28,6 +28,7 @@ mod dust;
 mod icons;
 mod look;
 mod motion;
+mod plan;
 mod ui;
 
 // For Linux. The recorder has the first five too.
@@ -61,6 +62,8 @@ mod paint;
 mod screens;
 #[path = "linux/share.rs"]
 mod share;
+#[path = "linux/smaller.rs"]
+mod smaller;
 
 /// Some shared files write how long their start takes. Only the test mode of the recorder wants to know it.
 pub static STAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

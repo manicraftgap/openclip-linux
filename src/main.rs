@@ -84,6 +84,8 @@ mod motion;
 #[cfg(windows)]
 mod screens;
 #[cfg(windows)]
+mod plan;
+#[cfg(windows)]
 mod share;
 #[cfg(windows)]
 mod ui;

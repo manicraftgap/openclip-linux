@@ -12,8 +12,8 @@
 mod files;
 pub use files::*;
 #[path = "trim.rs"]
-mod trim;
-pub use trim::trim;
+pub mod trim;
+pub use trim::{make_cut, own_name, same_picture, trim};
 
 use crate::audio::RATE;
 pub use crate::ears::levels;

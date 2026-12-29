@@ -12,7 +12,7 @@ use crate::settings::Settings;
 use crate::toast::{show, Kind};
 use crate::tray::{Face, Mark, Tray};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -32,6 +32,8 @@ pub const CMD_PAUSE: usize = 7;
 pub const CMD_RECORD: usize = 9;
 /// Choose another screen.
 pub const CMD_PICK: usize = 10;
+/// Open the window, or bring it to the front.
+pub const CMD_WINDOW: usize = 11;
 
 /// So long the program waits at its end for a clip that goes to a slow disk.
 const LAST_SAVE: Duration = Duration::from_secs(120);
@@ -64,6 +66,8 @@ struct App {
     noted: Option<String>,
     counted: (Instant, u64, u64),
     quit: bool,
+    /// There is a program with a window.
+    window: bool,
 }
 
 /// Open a file or a folder with the program that the user has for it.
@@ -71,10 +75,29 @@ fn open(target: &Path) {
     let target = target.to_path_buf();
     // The other program can stay for hours. Somebody must take its result at the end.
     std::thread::spawn(move || {
-        if let Err(e) = std::process::Command::new("xdg-open").arg(&target).status() {
+        if let Err(e) = crate::ask::with_signals(std::process::Command::new("xdg-open").arg(&target)).status() {
             crate::log::note(format!("xdg-open does not start: {e}"));
         }
     });
+}
+
+/// The program with the window, `openclip-ui`. None: only the recorder is installed.
+pub fn window() -> Option<PathBuf> {
+    crate::ask::find("openclip-ui", "OPENCLIP_UI")
+}
+
+/// Open the window. When there is one already, it comes to the front: `openclip-ui` looks after that.
+fn open_window() {
+    let Some(p) = window() else { return };
+    let mut c = std::process::Command::new(p);
+    // The permission of the bar to take the keys away from the window in front.
+    c.env_remove("XDG_ACTIVATION_TOKEN");
+    if let Some(t) = crate::tray::TOKEN.lock().unwrap().take() {
+        c.env("XDG_ACTIVATION_TOKEN", t);
+    }
+    if let Err(e) = crate::ask::start(&mut c) {
+        crate::log::note(format!("The window does not start: {e}"));
+    }
 }
 
 fn name_of(p: &Path) -> String {
@@ -390,7 +413,7 @@ impl App {
         if !self.last_saved.is_empty() {
             tip.push_str(&format!(" Last clip: {}", self.last_saved));
         }
-        Face { mark, tip, paused: self.paused, filming, length }
+        Face { mark, tip, paused: self.paused, filming, length, window: self.window }
     }
 
     fn update_tray(&mut self) {
@@ -433,6 +456,7 @@ impl App {
         match cmd {
             CMD_SAVE => self.save(self.settings.clip_seconds, None),
             CMD_FOLDER => self.folder(),
+            CMD_WINDOW => open_window(),
             CMD_SETTINGS => open(&Settings::path()),
             CMD_PAUSE => self.pause(),
             CMD_RECORD => self.film(None, None),
@@ -615,6 +639,7 @@ pub fn run(again: bool, paused: bool) {
         noted: None,
         counted: (Instant::now(), 0, 0),
         quit: false,
+        window: window().is_some(),
         settings,
     };
     crate::log::begin(if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);

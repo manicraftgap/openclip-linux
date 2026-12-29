@@ -23,6 +23,17 @@ pub struct Field {
     before: Vec<(Vec<u16>, usize)>,
     /// The last change was one letter, so the next one belongs to the same step back.
     typing: bool,
+    /// What an input method shows before the user takes it: the letters, and the part of them that it marks. The caret is at
+    /// the end of that part. It is not in the text yet.
+    draft: Option<(Vec<u16>, (usize, usize))>,
+}
+
+/// The field as the window draws it.
+pub struct View {
+    pub text: String,
+    pub sel: (usize, usize),
+    /// The letters of the input method.
+    pub draft: (usize, usize),
 }
 
 impl Field {
@@ -35,7 +46,66 @@ impl Field {
         String::from_utf16_lossy(&self.text)
     }
 
+    pub fn view(&self) -> View {
+        let (a, b) = self.selection();
+        let Some((d, m)) = &self.draft else { return View { text: self.text(), sel: (a, b), draft: (0, 0) } };
+        // It takes the place of the selection. When the user stops, the selection is there again.
+        let text = [&self.text[..a], d, &self.text[b..]].concat();
+        View { text: String::from_utf16_lossy(&text), sel: (a + m.0, a + m.1), draft: (a, a + d.len()) }
+    }
+
+    /// The letters of the input method, with the marked part in bytes as Wayland tells it. An empty text: there are none.
+    /// False: nothing changed.
+    pub fn draft(&mut self, t: &str, mark: Option<(usize, usize)>) -> bool {
+        let at = |i: usize| t.char_indices().take_while(|c| c.0 < i).map(|c| c.1.len_utf16()).sum::<usize>();
+        let all: Vec<u16> = t.encode_utf16().collect();
+        let n = all.len();
+        // Without a mark there is no caret in it. The end is the best place for one.
+        let (a, b) = mark.map_or((n, n), |m| (at(m.0), at(m.1)));
+        let new = (n > 0).then_some((all, (a.min(b), a.max(b))));
+        let old = std::mem::replace(&mut self.draft, new);
+        old != self.draft
+    }
+
+    /// The user did something else: the letters of the input method go into the text as they are.
+    pub fn settle(&mut self) -> bool {
+        let Some((d, _)) = self.draft.take() else { return false };
+        self.put(&String::from_utf16_lossy(&d));
+        true
+    }
+
+    pub fn drafts(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The text for an input method, and the caret and the other end of the selection in it, in bytes.
+    pub fn around(&self) -> (String, i32, i32) {
+        let at = |i: usize| String::from_utf16_lossy(&self.text[..i]).len() as i32;
+        (self.text(), at(self.caret), at(self.from))
+    }
+
+    /// The input method deletes so many bytes before and after the selection.
+    pub fn delete_around(&mut self, before: usize, after: usize) -> bool {
+        let (a, b) = self.selection();
+        // How many parts of UTF-16 have this many bytes. Never the half of a letter.
+        fn parts(c: impl Iterator<Item = char>, most: usize) -> usize {
+            let mut left = most;
+            c.take_while(|c| left.checked_sub(c.len_utf8()).map(|l| left = l).is_some()).map(|c| c.len_utf16()).sum()
+        }
+        let (l, r) = (String::from_utf16_lossy(&self.text[..a]), String::from_utf16_lossy(&self.text[b..]));
+        let (l, r) = (parts(l.chars().rev(), before), parts(r.chars(), after));
+        if l + r == 0 {
+            return false;
+        }
+        self.keep(false);
+        self.text.drain(b..b + r);
+        self.text.drain(a - l..a);
+        (self.from, self.caret) = (self.from - l, self.caret - l);
+        true
+    }
+
     pub fn set(&mut self, text: &str) {
+        self.draft = None;
         self.text = text.encode_utf16().collect();
         (self.from, self.caret) = (0, self.text.len());
     }
@@ -169,6 +239,37 @@ mod tests {
         assert_eq!(f.text(), "film ");
         while f.undo() {}
         assert_eq!(f.text(), "old");
+    }
+
+    /// As an input method for Japanese does it: letters that change, then the word that the user takes.
+    #[test]
+    fn input_method() {
+        let mut f = Field::new("Clip 1", 40);
+        // The old name is selected. It stays until there is a real text.
+        assert!(f.draft("に", Some((3, 3))));
+        let v = f.view();
+        assert_eq!((v.text.as_str(), v.sel, v.draft, f.text().as_str()), ("に", (1, 1), (0, 1), "Clip 1"));
+        assert!(f.draft("にほん", Some((0, 9))) && !f.draft("にほん", Some((0, 9))));
+        assert_eq!((f.view().sel, f.view().draft), ((0, 3), (0, 3)));
+        // Escape: the selection is back.
+        assert!(f.draft("", None));
+        assert_eq!((f.view().text.as_str(), f.view().sel, f.view().draft), ("Clip 1", (0, 6), (0, 0)));
+        f.draft("にほん", None);
+        assert!(f.draft("", None) && f.put("日本"));
+        assert_eq!((f.text().as_str(), f.around()), ("日本", ("日本".into(), 6, 6)));
+        // In the middle of a text, with a letter that has two parts.
+        f.put("\u{20bb7}野");
+        f.go(To::Left, false);
+        f.draft("か", Some((3, 3)));
+        assert_eq!((f.view().text.as_str(), f.view().sel, f.view().draft), ("日本\u{20bb7}か野", (5, 5), (4, 5)));
+        // A click ends it and keeps the letters.
+        assert!(f.settle() && !f.settle());
+        assert_eq!((f.text().as_str(), f.around().1), ("日本\u{20bb7}か野", 13));
+        // 3 + 4 bytes before the caret, and one letter after it. A part of a letter stays complete.
+        assert!(f.delete_around(8, 3));
+        assert_eq!((f.text().as_str(), f.selection()), ("日本", (2, 2)));
+        assert!(!f.delete_around(2, 9) && f.undo());
+        assert_eq!(f.text(), "日本\u{20bb7}か野");
     }
 
     #[test]

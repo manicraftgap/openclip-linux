@@ -77,17 +77,9 @@ impl Kind {
     }
 }
 
-/// The graphics cards of this PC.
-fn cards() -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir("/dev/dri").into_iter().flatten().flatten().map(|e| e.path().to_string_lossy().into_owned()).collect();
-    v.retain(|p| p.starts_with("/dev/dri/renderD"));
-    v.sort();
-    v
-}
-
 impl Encoder {
     pub fn new(_device: &(), w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
-        let (want, cards) = (std::env::var("OPENCLIP_ENCODER").unwrap_or_default(), cards());
+        let (want, cards) = (std::env::var("OPENCLIP_ENCODER").unwrap_or_default(), av::cards());
         let mut why = vec![];
         if cards.is_empty() && (want.is_empty() || want == "vaapi") {
             why.push("VA-API (there is no /dev/dri/renderD*)".to_string());
@@ -299,7 +291,7 @@ mod tests {
         crate::av::quiet();
         let want = std::env::var("OPENCLIP_ENCODER").unwrap_or_default();
         let mut worked = 0;
-        for kind in Kind::list(&want, cards()) {
+        for kind in Kind::list(&want, av::cards()) {
             let open = |second| Encoder::open(&kind, second, 640, 360, 60, RateControl::PeakVbr(3_000_000, 4_500_000), 120);
             let mut enc = match open(false).or_else(|_| open(true)) {
                 Ok(e) => e,

@@ -191,11 +191,15 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// A file for the replay. It has no name, so it is gone when the program ends, also after a crash.
-/// Not in `/tmp`: that is often in RAM.
-pub fn temporary_file() -> io::Result<File> {
+/// For files that nobody needs after a while: `~/.cache/openclip`. Not in `/tmp`: that is often in RAM.
+pub fn cache_folder() -> PathBuf {
     let home = folder("XDG_CACHE_HOME", ".cache");
-    let dir = if std::fs::create_dir_all(&home).is_ok() { home } else { std::env::temp_dir() };
+    if std::fs::create_dir_all(&home).is_ok() { home } else { std::env::temp_dir() }
+}
+
+/// A file for the replay. It has no name, so it is gone when the program ends, also after a crash.
+pub fn temporary_file() -> io::Result<File> {
+    let dir = cache_folder();
     let open = || File::options().read(true).write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(&dir);
     open().or_else(|_| {
         let p = dir.join(format!("replay-{}-{}.tmp", std::process::id(), now()));

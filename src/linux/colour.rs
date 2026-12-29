@@ -22,12 +22,16 @@ pub fn kind(f: &ff::AVFrame) -> Option<ff::AVPixelFormat> {
     [AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P10LE].into_iter().find(|k| *k as i32 == f.format)
 }
 
+/// BT.601 in place of BT.709. Clips of OpenClip say BT.709. Small videos of others that say nothing have the older numbers.
+pub fn is_old(f: &ff::AVFrame) -> bool {
+    use ff::AVColorSpace::*;
+    matches!(f.colorspace, AVCOL_SPC_BT470BG | AVCOL_SPC_SMPTE170M) || f.colorspace == AVCOL_SPC_UNSPECIFIED && f.height < 720
+}
+
 impl Colours {
     pub fn of(f: &ff::AVFrame) -> Colours {
         let full = f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG || kind(f) == Some(AV_PIX_FMT_YUVJ420P);
-        // Clips of OpenClip say BT.709. Small videos of others that say nothing have the older numbers.
-        use ff::AVColorSpace::*;
-        let old = matches!(f.colorspace, AVCOL_SPC_BT470BG | AVCOL_SPC_SMPTE170M) || f.colorspace == AVCOL_SPC_UNSPECIFIED && f.height < 720;
+        let old = is_old(f);
         let (kr, kb) = if old { (0.299, 0.114) } else { (0.2126, 0.0722) };
         let (ys, cs) = if full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
         let fix = |v: f64| (v * 65536.0).round() as i32;
@@ -44,18 +48,21 @@ impl Colours {
 }
 
 /// One line of a plane. Safe when the decoder made the plane for at least `y` + 1 lines.
-unsafe fn plane(f: &ff::AVFrame, p: usize, y: usize, bytes: usize) -> &[u8] {
+pub unsafe fn plane(f: &ff::AVFrame, p: usize, y: usize, bytes: usize) -> &[u8] {
     std::slice::from_raw_parts(f.data[p].offset(y as isize * f.linesize[p] as isize), bytes)
 }
 
 /// For several threads that only read the picture.
-struct Shared<'a>(&'a ff::AVFrame);
+pub struct Shared<'a>(&'a ff::AVFrame);
 
-// Safe: the decoder is not at work on a picture that it gave away, and `draw` waits for its threads.
+// Safe: the decoder is not at work on a picture that it gave away, and who uses this waits for its threads.
 unsafe impl Sync for Shared<'_> {}
 
-impl Shared<'_> {
-    fn get(&self) -> &ff::AVFrame {
+impl<'a> Shared<'a> {
+    pub fn new(f: &'a ff::AVFrame) -> Self {
+        Shared(f)
+    }
+    pub fn get(&self) -> &ff::AVFrame {
         self.0
     }
 }
