@@ -5,7 +5,7 @@
 //! `cuda.h`. The steps are the ones of OBS (`nvenc-opengl.c`).
 
 use crate::av;
-use crate::nv12::Picture;
+use crate::nv12::{Picture, Place};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::io::{Error, Result};
 
@@ -167,10 +167,10 @@ impl Cuda {
         r
     }
 
-    /// Copy a picture between the RAM and the card. Exactly one of both has `card`.
+    /// Copy a picture between the RAM and the card.
     pub fn move_picture(&self, from: &Picture, to: &Picture) -> Result<()> {
         let _in = self.enter()?;
-        (0..2).try_for_each(|i| self.copy(plane(from, i, from.card), plane(to, i, to.card), to, i))?;
+        (0..2).try_for_each(|i| self.copy(plane(from, i, from.at == Place::Cuda), plane(to, i, to.at == Place::Cuda), to, i))?;
         check(&self.f, "the copy", unsafe { (self.f.finish)() })
     }
 

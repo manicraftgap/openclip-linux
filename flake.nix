@@ -139,8 +139,9 @@
             ];
             nativeBuildInputs = [ pkgs.makeWrapper ];
             postBuild = ''
+              # curl loads the picture of a game for the Discord status.
               wrapProgram "$out/bin/openclip" \
-                --prefix PATH : "${pkgs.xdg-utils}/bin"
+                --prefix PATH : "${pkgs.xdg-utils}/bin:${pkgs.curl}/bin"
             '';
             meta = {
               description = "OpenClip recorder and Wayland UI for NixOS/Hyprland";

@@ -10,7 +10,7 @@ The port for Wayland, PipeWire and `xdg-desktop-portal`. Made for NixOS with Hyp
   of the recorder with its orders. The viewer and the editor play the clips with their sound, the editor saves cuts, and
   "Copy for Discord" makes a file below the limit of Discord and puts it into the clipboard.
 
-Not yet: the Discord status.
+The Discord status shows the game while OpenClip records. It is off until you turn it on in the settings.
 
 ## Start
 
@@ -119,7 +119,7 @@ New for Linux, in `src/linux/` and `src/os/linux.rs`, about 5 000 lines and 1 00
 | `tray.rs`, `toast.rs` | `Shell_NotifyIcon`, layered window | StatusNotifierItem, `org.freedesktop.Notifications` |
 | `media.rs`, `games.rs` | Recycle bin, foreground window | XDG trash, Hyprland's socket |
 
-The files of the window are in "Phase 2" below. Not on Linux yet: `discord.rs`. `update.rs` is a stub, and the
+The files of the window are in "Phase 2" below. `update.rs` is a stub, and the
 manifest and the icons in the program file are for Windows only.
 
 ### Places that compile, and then do the wrong thing
@@ -207,7 +207,7 @@ clip of 15 s. Most of this waits for the sound of the last moment. No `evdev`, n
   5.5 MB, with its own profile `gui`, because it draws on the processor and needs fast code more than a small file.
 * The recorder links libEGL, so `libglvnd` is in `commonBuildInputs`. OpenGL itself and `libcuda.so.1` come from the driver
   when the program runs. There is no new crate.
-* The wrappers add only `xdg-utils`, and for the window the recorder. FFmpeg and libva of nixpkgs
+* The wrappers add only `xdg-utils`, for the recorder `curl`, and for the window the recorder. FFmpeg and libva of nixpkgs
   look for the drivers in `/run/opengl-driver` by themselves. This needs `hardware.graphics.enable = true`.
 * FFmpeg of nixpkgs is GPL because of x264. Who gives the finished program to others must follow that licence too.
 
@@ -219,7 +219,7 @@ On Ubuntu 24.04 without a graphics card, with a complete session: sway 1.9 witho
 `xdg-desktop-portal-wlr` 0.9 with two lines changed so that it works without DMA-BUF, WirePlumber 0.4.17, mako. Once with
 PipeWire 1.0.5 and FFmpeg 6.1, and once with PipeWire 1.6.12 and FFmpeg 9.1, the versions of nixos-unstable.
 
-* The recorder: 70 tests, also without network, home folder and session, as in the sandbox of Nix.
+* The recorder: 76 tests, also without network, home folder and session, as in the sandbox of Nix.
 * 18 checks of the command line with real clips: `ffprobe`, all frames decode, one frame for each 1/60 s.
 * Sound and picture: a program flashes and clicks, and writes down when both really happened. The clips were off by 4 to 22 ms.
   One frame has 17 ms.
@@ -273,7 +273,7 @@ A program of its own, `openclip-ui`. It uses the same `ui.rs` as Windows, so it 
 | File | Lines | State | What |
 | --- | --: | --- | --- |
 | `Cargo.toml` | 102 | +23 | Feature, optional crates, second program, profile `gui` |
-| `flake.nix` | 196 | new | Packages `openclip`, `openclip-ui` and `default`, a shell, and the NixOS module. Playback needed no change there |
+| `flake.nix` | 197 | new | Packages `openclip`, `openclip-ui` and `default`, a shell, and the NixOS module. Playback needed no change there |
 | `ui.rs` | 7151 | +535 −839 | What named Windows went to `ui/shell.rs`. New: what both windows do with the mouse, the keys and time |
 | `ui/shell.rs` | 713 | moved | The window procedure, the keys and the text field of Windows |
 | `look.rs` | 322 | moved | Colours, shadows, glass and the reader for icons, from `gfx.rs` |
@@ -317,7 +317,7 @@ the first plan:
 
 * The pictures are `ARGB8888` and not NV12. Hyprland takes only RGB from shared memory. The processor decodes: H.264 with 1080 lines and 60 fps needs 15 to 36 % of
   one slow core, the colours included.
-* The surface is up to 48 points larger than the hole on each side. Hyprland makes round corners on each surface of a window,
+* The surface is a little larger than the hole on each side. Hyprland makes round corners on each surface of a window,
   and without this border the desktop would be visible in the corners of the video. The border is clear, and the first two
   points of it have the colour of the edge.
 * A compositor without `wl_subcompositor` or `wp_viewporter` gets the video drawn into the window. This needs much more of the
@@ -392,15 +392,17 @@ without a graphics card) moves a scaled surface by some points. This fault is it
 `card.rs` makes a texture of the picture, and NV12 in the size of the clip. Then there are two ways:
 
 * The screen is on an NVIDIA card: CUDA copies the NV12 picture into the encoder. Nothing goes through RAM.
-* Else, for example on a laptop where Hyprland runs on the card inside of the processor: only the small NV12 picture goes through
-  RAM to the encoder. This is also the way for VA-API.
+* The screen is on a card from AMD or Intel, and VA-API there makes the clip: OpenGL writes into the surface of the encoder, which
+  is a DMA-BUF too. Nothing goes through RAM.
+* Else, for example on a laptop where Hyprland runs on the card inside of the processor and NVENC makes the clip: only the small
+  NV12 picture goes through RAM.
 
 At the start the recorder converts one picture in both ways and compares them. When a step fails, also later, it goes on with the
 next way, at the end with RAM as before. `openclip --status` says which one it is:
 
 | `encoder` | `conversion` | |
 | --- | --- | --- |
-| `NVENC, straight from the card` | `graphics card (…)` | Nothing goes through RAM |
+| `NVENC` or `VA-API (…)`, with `straight from the card` | `graphics card (…)` | Nothing goes through RAM |
 | `NVENC` or `VA-API (…)` | `graphics card (…)` | Only the NV12 picture does |
 | any | `processor (…), pictures in RAM` | As before phase 3. The log has the reason, or the compositor chose it |
 
@@ -430,4 +432,30 @@ recording itself was right: at 2560 x 1600, each pixel of the edge is at most 1 
 * The voice chat, live, with PipeWire 1.0 and 1.6, and WirePlumber 0.4 and 0.5: the same device, another one, an equalizer. The
   tracks "Game" and the mix are at most 0.5 ms apart.
 
-**Not checked:** a real NVIDIA, AMD or Intel driver, Hyprland itself, and the names that Discord gives its streams today.
+**Not checked** here: a real NVIDIA, AMD or Intel driver, Hyprland itself, and the names that Discord gives its streams today.
+
+On a laptop with an RTX 4070, Hyprland and a screen of 240 Hz the user found the motion smooth and the voice chat right (29
+December 2026).
+
+### After phase 3
+
+**The clip in the paused editor.** Two rules of Hyprland 0.57 were behind this, and other compositors do not have them:
+
+* *The desktop was visible in place of the clip until it played.* Hyprland takes a new size of a surface only together with a
+  picture (`SSurfaceState::updateFrom`). The first picture was one point large, and its place came after it, without a picture. So
+  now each new place comes with the picture.
+* *The first lines on the left and above were old ones, on the screen but not in a screenshot.* When Hyprland calculates what to
+  draw again, it forgets where the shown part of a picture begins (`CWLSurface::computeDamage`). With a clip more than 1920 points
+  wide this reached into the clip. Now the part begins with the corner of the picture. Near the edge of the window the compositor
+  gets the same memory with less border.
+
+The test `the_video_is_in_its_hole` has the rule of Hyprland and checks it for each page. With the requests of the real window, 36 of
+98 had a wrong size before, and none has now.
+
+**Discord status.** `discord.rs` is the file of Windows. The pipe is a socket here, `discord-ipc-0` to `9`, also in the folders of
+Flatpak and Snap, and Vesktop uses the same one. The picture of the game comes from Discord's public list, with `curl`, one time
+for each game. The wrapper of `openclip` has `curl` for it, and without it the status shows the logo. Checked with a stand-in for
+Discord: it starts later, the replay is paused, the switch goes off.
+
+**Left out on purpose:** the player decodes on the processor. The card could do it, but on a laptop each clip would first wake up
+the NVIDIA card, and open later.

@@ -28,6 +28,8 @@ pub const CMD_FOLDER: usize = 2;
 pub const CMD_SETTINGS: usize = 3;
 pub const CMD_QUIT: usize = 6;
 pub const CMD_PAUSE: usize = 7;
+/// There is a picture for the Discord status.
+pub const CMD_COVER: usize = 8;
 /// Start or stop a recording.
 pub const CMD_RECORD: usize = 9;
 /// Choose another screen.
@@ -68,6 +70,10 @@ struct App {
     quit: bool,
     /// There is a program with a window.
     window: bool,
+    /// The status in Discord, what it shows, and the games without a picture.
+    discord: Option<crate::discord::Status>,
+    playing: Option<crate::discord::Playing>,
+    no_cover: Vec<String>,
 }
 
 /// Open a file or a folder with the program that the user has for it.
@@ -218,6 +224,30 @@ impl App {
             self.noted = game;
         }
         *self.shared.film_game.lock().unwrap() = self.watch.game(1);
+    }
+
+    /// Tell Discord which game runs. Only while OpenClip records.
+    fn tell_discord(&mut self) {
+        if !self.settings.discord {
+            (self.discord, self.playing) = (None, None);
+            return;
+        }
+        let game = self.watch.playing.clone().filter(|_| !self.paused);
+        let new = game.map(|g| {
+            // The same game as before: its picture is known.
+            let known = self.playing.as_ref().filter(|p| p.game == g.name && !p.cover.is_empty()).map(|p| p.cover.clone());
+            let asked = self.no_cover.contains(&g.name);
+            let cover = known.or_else(|| if asked { None } else { crate::discord::cover(&g.name) }).unwrap_or_default();
+            if cover.is_empty() && !asked {
+                self.no_cover.push(g.name.clone());
+                crate::discord::ask_cover(&g.name, &g.exe);
+            }
+            crate::discord::Playing { game: g.name, since: g.since, cover }
+        });
+        if new != self.playing {
+            self.playing = new;
+            self.discord.get_or_insert_with(crate::discord::Status::new).show(self.playing.clone());
+        }
     }
 
     /// Save the last `seconds`. Who asked gets the name of the file, or the reason why there is none.
@@ -461,6 +491,10 @@ impl App {
             CMD_PAUSE => self.pause(),
             CMD_RECORD => self.film(None, None),
             CMD_PICK => self.pick(),
+            CMD_COVER => {
+                self.no_cover.clear();
+                self.tell_discord();
+            }
             CMD_QUIT => self.quit = true,
             _ => {}
         }
@@ -546,6 +580,7 @@ impl App {
     /// Every two seconds.
     fn tick(&mut self) {
         self.look();
+        self.tell_discord();
         self.check();
         if self.greet && self.state() == STATE_RECORDING {
             self.greet = false;
@@ -640,6 +675,9 @@ pub fn run(again: bool, paused: bool) {
         counted: (Instant::now(), 0, 0),
         quit: false,
         window: window().is_some(),
+        discord: None,
+        playing: None,
+        no_cover: vec![],
         settings,
     };
     crate::log::begin(if again { "OpenClip starts again after a crash" } else if paused { "OpenClip starts and stays paused" } else { "OpenClip starts" }, &app.settings);

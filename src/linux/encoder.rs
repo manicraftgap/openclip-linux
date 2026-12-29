@@ -5,8 +5,8 @@
 //! frames of h264.rs need this. `StreamInfo::parse` looks at the real stream, and without them the recorder still works.
 
 use crate::av::{self, ff};
-use crate::cuda::Cuda;
-use crate::nv12::Picture;
+use crate::card::Device;
+use crate::nv12::{Picture, Place};
 use std::io::{Error, Result};
 use std::rc::Rc;
 
@@ -31,8 +31,8 @@ pub struct Encoder {
     packet: av::Packet,
     /// Pictures in the memory of the graphics card, for VA-API. The others take the picture from RAM.
     on_card: Option<av::Buffer>,
-    /// The samples are on the card of NVENC, and the picture of the screen goes straight there.
-    there: bool,
+    /// The samples are on the card, and the picture of the screen goes straight there.
+    there: Option<Place>,
     /// The encoder copies a picture before `encode` returns. So two are enough: the newest one, and the next one.
     samples: [Sample; 2],
     /// The newest input frame. With it the encoder can make a keyframe of a still screen.
@@ -81,7 +81,7 @@ impl Kind {
 }
 
 impl Encoder {
-    pub fn new(cuda: &Option<Rc<Cuda>>, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
+    pub fn new(device: &Option<Device>, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
         let (want, cards) = (std::env::var("OPENCLIP_ENCODER").unwrap_or_default(), av::cards());
         let mut why = vec![];
         if cards.is_empty() && (want.is_empty() || want == "vaapi") {
@@ -92,13 +92,18 @@ impl Encoder {
             why.push(format!("OPENCLIP_ENCODER is \"{want}\", but it can only be nvenc, vaapi, vaapi:/dev/dri/renderD128 or x264"));
         }
         for kind in kinds {
-            // The way without RAM is only for NVENC. When that does not work, the usual one does.
-            let ways = if kind == Kind::Nvenc && cuda.is_some() { &[(true, false), (true, true), (false, false), (false, true)][..] } else { &[(false, false), (false, true)] };
+            // The way without RAM is only for the encoder on the card of the screen. When it does not work, the usual one does.
+            let near = device.as_ref().filter(|d| match (&kind, d) {
+                (Kind::Nvenc, Device::Cuda(_)) => true,
+                (Kind::Vaapi(card), Device::Render(node)) => card == node,
+                _ => false,
+            });
+            let ways = if near.is_some() { &[(true, false), (true, true), (false, false), (false, true)][..] } else { &[(false, false), (false, true)] };
             // Some cards have only the encoder with low power, and an old one from NVIDIA does not take the wish for one
             // reference picture. So there is a second try with another setting.
             for &(there, second) in ways {
                 let last = !there && second;
-                match Self::open(&kind, cuda.as_deref().filter(|_| there), second, w, h, fps, rc, gop_frames) {
+                match Self::open(&kind, near.filter(|_| there), second, w, h, fps, rc, gop_frames) {
                     Ok(mut e) => {
                         if kind == Kind::X264 && !why.is_empty() {
                             e.notes.push(format!("No encoder of a graphics card works: {}", why.join(", ")));
@@ -106,7 +111,7 @@ impl Encoder {
                         return Ok(e);
                     }
                     Err(e) if last || kind == Kind::X264 => why.push(format!("{} ({e})", kind.name())),
-                    Err(e) if there && second => crate::log::note(format!("NVENC does not take pictures from its own card: {e}")),
+                    Err(e) if there && second => crate::log::note(format!("{} does not take pictures from its own card: {e}", kind.name())),
                     Err(_) => {}
                 }
                 if kind == Kind::X264 {
@@ -118,7 +123,7 @@ impl Encoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open(kind: &Kind, cuda: Option<&Cuda>, second: bool, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
+    fn open(kind: &Kind, device: Option<&Device>, second: bool, w: u32, h: u32, fps: u32, rc: RateControl, gop_frames: u32) -> Result<Self> {
         let mut c = av::Coder::encoder(match kind {
             Kind::Nvenc => "h264_nvenc",
             Kind::Vaapi(_) => "h264_vaapi",
@@ -189,13 +194,15 @@ impl Encoder {
                 o.push(("crf", quant(q)));
             }
         }
-        let there = match cuda {
-            Some(x) => {
+        let there = match device {
+            Some(Device::Cuda(x)) => {
                 let pool = av::Buffer::pool(&x.device, w, h, 0)?;
                 c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_CUDA;
                 c.hw_frames_ctx = pool.share();
                 Some(pool)
             }
+            // The surfaces of the encoder itself. Then there is nothing to copy.
+            Some(Device::Render(_)) => on_card.take(),
             None => None,
         };
         let refused = c.open(&o)?;
@@ -209,7 +216,7 @@ impl Encoder {
             packet: av::Packet::new()?,
             on_card,
             samples: [sample()?, sample()?],
-            there: there.is_some(),
+            there: device.map(|d| if matches!(d, Device::Cuda(_)) { Place::Cuda } else { Place::Surface(std::ptr::null_mut()) }),
             last: None,
             pending: 0,
             frame_time: 10_000_000 / fps as i64,
@@ -223,7 +230,11 @@ impl Encoder {
     pub fn alloc_frame(&mut self, _sink: &mut dyn FnMut(&[u8], i64)) -> Result<(Sample, Picture)> {
         let used = self.last.as_ref().is_some_and(|l| Rc::ptr_eq(l, &self.samples[0]));
         let f = self.samples[used as usize].clone();
-        let p = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w: f.width as usize, h: f.height as usize, card: self.there };
+        let at = match self.there {
+            Some(Place::Surface(_)) => Place::Surface(f.surface()),
+            a => a.unwrap_or(Place::Ram),
+        };
+        let p = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w: f.width as usize, h: f.height as usize, at };
         Ok((f, p))
     }
 
@@ -387,7 +398,7 @@ mod tests {
             assert!(wrong.is_empty(), "{}: frames {wrong:?}", kind.name());
             // The picture is the one that went in. After the frames with new numbers this shows that nothing broke.
             let mut own = vec![0u8; 640 * 540];
-            draw(&Picture { y: own.as_mut_ptr(), uv: unsafe { own.as_mut_ptr().add(640 * 360) }, strides: (640, 640), w: 640, h: 360, card: false }, 83);
+            draw(&Picture { y: own.as_mut_ptr(), uv: unsafe { own.as_mut_ptr().add(640 * 360) }, strides: (640, 640), w: 640, h: 360, at: Place::Ram }, 83);
             let e: f64 = seen[89].iter().zip(&own).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / (640.0 * 360.0);
             println!("{}: works with repeat frames, mean error {:.1}", kind.name(), e.sqrt());
             assert!(e.sqrt() < 6.0);

@@ -100,6 +100,11 @@ impl Frame {
         check("copy to the graphics card", unsafe { ff::av_hwframe_transfer_data(self.0, from.0, 0) }).map(|_| ())
     }
 
+    /// This picture for `Place::Surface`.
+    pub fn surface(&self) -> *mut std::ffi::c_void {
+        self.0 as _
+    }
+
     /// The time of this picture, and if it must be a keyframe.
     pub fn mark(&self, pts: i64, kind: ff::AVPictureType) {
         // Safe: the object belongs to one thread, and FFmpeg reads it only in `send`.
@@ -109,6 +114,95 @@ impl Frame {
     /// The encoder can still read the sound of the call before. Then this gets new memory.
     pub fn writable(&mut self) -> Result<()> {
         check("a block of sound", unsafe { ff::av_frame_make_writable(self.0) }).map(|_| ())
+    }
+}
+
+/// One plane of a surface, as a DMA-BUF.
+#[derive(Clone, Copy, Debug)]
+pub struct Plane {
+    pub fd: i32,
+    pub offset: u32,
+    pub pitch: u32,
+    pub modifier: u64,
+    pub fourcc: u32,
+}
+
+/// The planes of a surface of VA-API, to write to them. They are valid as long as the frame lives that comes with them.
+///
+/// Safe when `surface` is the `AVFrame` of a surface that lives.
+pub unsafe fn planes(surface: *mut std::ffi::c_void) -> Result<(Frame, Vec<Plane>)> {
+    let mut f = Frame::new()?;
+    f.format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
+    const WRITE_ALL_DIRECT: i32 = 2 | 4 | 8;
+    check("the surface as a DMA-BUF", ff::av_hwframe_map(f.0, surface as *const ff::AVFrame, WRITE_ALL_DIRECT))?;
+    let v = drm::read(&*(f.data[0] as *const drm::Frame));
+    Ok((f, v))
+}
+
+/// Copy a picture between a surface and the RAM. Safe when both are frames that live.
+pub unsafe fn transfer(to: *mut std::ffi::c_void, from: *mut std::ffi::c_void) -> Result<()> {
+    check("copy between the graphics card and the RAM", ff::av_hwframe_transfer_data(to as _, from as _, 0)).map(|_| ())
+}
+
+/// `hwcontext_drm.h`, which the bindings do not have.
+mod drm {
+    use super::Plane;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Object {
+        pub fd: i32,
+        pub size: usize,
+        pub modifier: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Part {
+        pub object: i32,
+        pub offset: isize,
+        pub pitch: isize,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Layer {
+        pub format: u32,
+        pub count: i32,
+        pub planes: [Part; 4],
+    }
+    #[repr(C)]
+    pub struct Frame {
+        pub objects: i32,
+        pub object: [Object; 4],
+        pub layers: i32,
+        pub layer: [Layer; 4],
+    }
+
+    /// All planes in one list. Some drivers give NV12 as one layer with two planes, others as two layers.
+    pub fn read(f: &Frame) -> Vec<Plane> {
+        let mut v = vec![];
+        for l in &f.layer[..f.layers.clamp(0, 4) as usize] {
+            for (i, p) in l.planes[..l.count.clamp(0, 4) as usize].iter().enumerate() {
+                let Some(o) = f.object.get(p.object as usize) else { continue };
+                let fourcc = if l.format == u32::from_le_bytes(*b"NV12") { u32::from_le_bytes(if i == 0 { *b"R8  " } else { *b"GR88" }) } else { l.format };
+                v.push(Plane { fd: o.fd, offset: p.offset as u32, pitch: p.pitch as u32, modifier: o.modifier, fourcc });
+            }
+        }
+        v
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn as_in_the_header() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!([size_of::<Object>(), size_of::<Part>(), size_of::<Layer>(), size_of::<Frame>()], [24, 24, 104, 528]);
+        assert_eq!([offset_of!(Frame, object), offset_of!(Frame, layers), offset_of!(Frame, layer), offset_of!(Layer, planes)], [8, 104, 112, 8]);
+        let part = |offset| Part { object: 0, offset, pitch: 64 };
+        let of = |f: &[u8; 4], count, planes| Layer { format: u32::from_le_bytes(*f), count, planes };
+        let o = Object { fd: 5, size: 0, modifier: 9 };
+        let (one, y, uv) = (of(b"NV12", 2, [part(0), part(640), part(0), part(0)]), of(b"R8  ", 1, [part(0); 4]), of(b"GR88", 1, [part(640); 4]));
+        for f in [Frame { objects: 1, object: [o; 4], layers: 1, layer: [one; 4] }, Frame { objects: 1, object: [o; 4], layers: 2, layer: [y, uv, uv, uv] }] {
+            assert_eq!(read(&f).iter().map(|p| (p.fd, p.offset, p.pitch, p.modifier, p.fourcc.to_le_bytes())).collect::<Vec<_>>(), [(5, 0, 64, 9, *b"R8  "), (5, 640, 64, 9, *b"GR88")]);
+        }
     }
 }
 

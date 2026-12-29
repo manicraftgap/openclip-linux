@@ -37,8 +37,17 @@ pub struct Picture {
     pub strides: (usize, usize),
     pub w: usize,
     pub h: usize,
-    /// The places are on the graphics card (see cuda.rs) and not in RAM. Only `Capture::convert` can write there.
-    pub card: bool,
+    pub at: Place,
+}
+
+/// Where a picture for the encoder is. Only `Capture::convert` can write to the ones on a graphics card.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    Ram,
+    /// The addresses are the ones of CUDA (cuda.rs).
+    Cuda,
+    /// A surface of VA-API: this is its `AVFrame`, and there are no addresses.
+    Surface(*mut std::ffi::c_void),
 }
 
 /// 16 + 219 / 255 * (0.0722 B + 0.7152 G + 0.2126 R), in units of 1 / 2^15.
@@ -160,7 +169,7 @@ impl Converter {
     /// Write `img` into `out`. A picture with another shape gets black bars.
     pub fn convert(&mut self, img: &Image, out: &Picture) {
         assert!(img.w > 0 && img.h > 0 && img.stride >= img.w * 4 && img.data.len() >= img.stride * (img.h - 1) + img.w * 4);
-        assert!(!out.card && out.w % 2 == 0 && out.h % 2 == 0 && out.strides.0 >= out.w && out.strides.1 >= out.w);
+        assert!(out.at == Place::Ram && out.w % 2 == 0 && out.h % 2 == 0 && out.strides.0 >= out.w && out.strides.1 >= out.w);
         let ten = matches!(img.order, Order::Blue10 | Order::Red10);
         let (size, stride, data) = if ten || img.turn != 0 {
             let size = if img.turn % 2 == 1 { (img.h, img.w) } else { (img.w, img.h) };
@@ -548,7 +557,7 @@ mod tests {
         }
         fn picture(&mut self) -> Picture {
             let (w, h) = (self.1, self.2);
-            Picture { y: self.0.as_mut_ptr(), uv: unsafe { self.0.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, card: false }
+            Picture { y: self.0.as_mut_ptr(), uv: unsafe { self.0.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, at: Place::Ram }
         }
         fn y(&self, x: usize, y: usize) -> f64 {
             self.0[y * self.1 + x] as f64

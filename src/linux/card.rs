@@ -1,6 +1,7 @@
 //! The picture of the screen to NV12, on the graphics card. The compositor gives its picture as a DMA-BUF: a number for memory
 //! on the card. EGL makes a texture of it without a copy, and OpenGL writes NV12 with the same rules as nv12.rs. Then the
-//! small picture goes to the encoder: straight to NVENC when both are on the same NVIDIA card (cuda.rs), else through RAM.
+//! small picture goes to the encoder. When that one is on the same card, it goes there directly: to NVENC with cuda.rs, and for
+//! AMD and Intel into the surface of VA-API, which is a DMA-BUF too. Else it goes through RAM.
 //!
 //! This is more than less work for the recorder. For a picture in RAM Hyprland stops everything until the card has given all
 //! bytes, and with a busy card that takes many ms in each frame, also for the game. A DMA-BUF is only one more small job for
@@ -8,8 +9,9 @@
 //!
 //! There is no window and no screen here: EGL opens the card itself. Everything belongs to the thread of the recorder.
 
+use crate::av;
 use crate::cuda::{Cuda, Textures};
-use crate::nv12::{Order, Picture};
+use crate::nv12::{Order, Picture, Place};
 use crate::shape::fit;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::io::{Error, Result};
@@ -103,6 +105,8 @@ functions! { Gl:
     glPixelStorei(c_uint, c_int);
     glReadPixels(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void);
     glFlush();
+    glFinish();
+    glBlitFramebuffer(c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint);
     glDisable(c_uint);
 }
 
@@ -148,6 +152,36 @@ pub struct Shared {
     pub turn: u32,
 }
 
+/// The way from the card of the screen to the encoder on the same card, without RAM.
+#[derive(Clone)]
+pub enum Device {
+    /// To NVENC.
+    Cuda(Rc<Cuda>),
+    /// To the surfaces of VA-API on this card, as "/dev/dri/renderD128".
+    Render(String),
+}
+
+impl Device {
+    /// Bring a picture from RAM to its place on the card.
+    pub fn upload(&self, from: &Picture, to: &Picture) -> Result<()> {
+        match (self, to.at) {
+            (Device::Cuda(c), _) => c.move_picture(from, to),
+            (_, Place::Surface(s)) => {
+                let f = av::Frame::nv12(to.w as u32, to.h as u32)?;
+                // Safe: both are frames that live, and all have the same size.
+                unsafe {
+                    for y in 0..to.h * 3 / 2 {
+                        let (p, at, y) = if y < to.h { (0, from.y.add(y * from.strides.0), y) } else { (1, from.uv.add((y - to.h) * from.strides.1), y - to.h) };
+                        std::ptr::copy_nonoverlapping(at, f.data[p].add(y * f.linesize[p] as usize), to.w);
+                    }
+                    av::transfer(s, f.surface())
+                }
+            }
+            _ => Err(Error::other("no way to the encoder")),
+        }
+    }
+}
+
 /// The graphics cards that EGL knows, and what each of them can read.
 pub struct Cards {
     egl: Rc<Egl>,
@@ -156,6 +190,8 @@ pub struct Cards {
 
 struct Found {
     display: Display,
+    /// Its name for VA-API, as "/dev/dri/renderD128".
+    node: Option<String>,
     /// For each of `FORMATS` that it knows: how the pixels may lie.
     reads: Vec<(u32, Vec<u64>)>,
 }
@@ -202,7 +238,9 @@ impl Cards {
             let must = ["EGL_EXT_image_dma_buf_import_modifiers", "EGL_KHR_surfaceless_context", "EGL_KHR_no_config_context"];
             if must.iter().all(|m| can.split(' ').any(|c| c == *m)) {
                 let reads = reads(&egl, p);
-                list.push(Found { display, reads });
+                const RENDER_NODE: c_int = 0x3377;
+                let node = what.contains("EGL_EXT_device_drm_render_node").then(|| text(unsafe { (egl.eglQueryDeviceStringEXT)(*d, RENDER_NODE) })).filter(|n| !n.is_empty());
+                list.push(Found { display, node, reads });
             }
         }
         Ok(Cards { egl: Rc::new(egl), list })
@@ -230,7 +268,9 @@ impl Cards {
         let i = self.list.iter().position(|c| c.reads.iter().any(|r| r.0 == img.fourcc && r.1.contains(&img.modifier)));
         let i = i.ok_or_else(|| Error::other(format!("no card reads the form {:#x}", img.modifier)))?;
         let found = self.list.swap_remove(i);
-        Card::new(self.egl.clone(), found.display)
+        let mut c = Card::new(self.egl.clone(), found.display)?;
+        c.node = found.node;
+        Ok(c)
     }
 }
 
@@ -370,6 +410,8 @@ pub struct Card {
     linked: Option<Textures>,
     /// Why `cuda` is not there.
     pub no_cuda: String,
+    /// Its name for VA-API.
+    pub node: Option<String>,
     pub name: String,
 }
 
@@ -401,7 +443,7 @@ impl Card {
         let name = text(unsafe { (gl.glGetString)(RENDERER) });
         let mut c = Card {
             egl, gl, display, context, programs: vec![], screen: 0, look: 0, small: Sheet::default(), out: Default::default(), pack: 0, cuda: None, linked: None,
-            no_cuda: String::new(), name: name.split('/').next().unwrap_or_default().trim().into(),
+            no_cuda: String::new(), node: None, name: name.split('/').next().unwrap_or_default().trim().into(),
         };
         unsafe {
             let mut lines = 0;
@@ -503,8 +545,18 @@ impl Card {
         }
     }
 
-    /// Make the texture `screen` of the picture. There is no copy: it is the memory of the compositor.
+    /// Make the texture `screen` of the picture.
     fn import(&mut self, img: &Shared) -> Result<()> {
+        let new = self.shared(img.size, img.fourcc, img.modifier, &img.planes, "the picture of the compositor")?;
+        if self.screen != 0 {
+            unsafe { (self.gl.glDeleteTextures)(1, &self.screen) };
+        }
+        self.screen = new;
+        Ok(())
+    }
+
+    /// Make a texture of a DMA-BUF. There is no copy: it is the same memory.
+    fn shared(&self, size: (usize, usize), fourcc: u32, modifier: u64, planes: &[(i32, u32, u32)], what: &str) -> Result<c_uint> {
         const LINUX_DMA_BUF: c_uint = 0x3270;
         // For each plane: the memory, the begin, the bytes of a line, and the two halves of the modifier.
         const PLANES: [[c_int; 5]; 4] = [
@@ -513,26 +565,27 @@ impl Card {
             [0x3278, 0x3279, 0x327a, 0x3447, 0x3448],
             [0x3440, 0x3441, 0x3442, 0x3449, 0x344a],
         ];
-        let mut a = vec![0x3057, img.size.0 as c_int, 0x3056, img.size.1 as c_int, 0x3271, img.fourcc as c_int];
-        for (p, k) in img.planes.iter().zip(PLANES) {
-            a.extend([k[0], p.0, k[1], p.1 as c_int, k[2], p.2 as c_int, k[3], img.modifier as u32 as c_int, k[4], (img.modifier >> 32) as c_int]);
+        let mut a = vec![0x3057, size.0 as c_int, 0x3056, size.1 as c_int, 0x3271, fourcc as c_int];
+        for (p, k) in planes.iter().zip(PLANES) {
+            a.extend([k[0], p.0, k[1], p.1 as c_int, k[2], p.2 as c_int, k[3], modifier as u32 as c_int, k[4], (modifier >> 32) as c_int]);
         }
         a.push(NONE);
         let (egl, gl, null) = (&self.egl, &self.gl, std::ptr::null_mut());
+        let image = unsafe { (egl.eglCreateImageKHR)(self.display.0, null, LINUX_DMA_BUF, null, a.as_ptr()) };
+        if image.is_null() {
+            return Err(problem(&format!("the card does not take {what}")));
+        }
+        let t = self.texture();
         unsafe {
-            let image = (egl.eglCreateImageKHR)(self.display.0, null, LINUX_DMA_BUF, null, a.as_ptr());
-            if image.is_null() {
-                return Err(problem("the card does not take the picture of the compositor"));
-            }
-            if self.screen != 0 {
-                (gl.glDeleteTextures)(1, &self.screen);
-            }
-            self.screen = self.texture();
             (gl.glEGLImageTargetTexture2DOES)(TEXTURE_2D, image);
             // The texture keeps the memory.
             (egl.eglDestroyImageKHR)(self.display.0, image);
         }
-        self.ok("the picture of the compositor is no texture")
+        let r = self.ok(&format!("{what} is no texture"));
+        if r.is_err() {
+            unsafe { (gl.glDeleteTextures)(1, &t) };
+        }
+        r.map(|_| t)
     }
 
     /// Run a program for all pixels of `to` that lie in `at`.
@@ -599,14 +652,46 @@ impl Card {
 
     /// Bring the NV12 picture to its place: on the card, or in RAM.
     fn give(&mut self, out: &Picture) -> Result<()> {
-        if !out.card {
-            return self.read(&self.out, [(RED, out.y, out.strides.0), (RG, out.uv, out.strides.1)]);
+        match out.at {
+            Place::Ram => return self.read(&self.out, [(RED, out.y, out.strides.0), (RG, out.uv, out.strides.1)]),
+            Place::Surface(s) => {
+                // Safe: it is a frame of the encoder.
+                let (_open, planes) = unsafe { av::planes(s)? };
+                return self.fill(&planes);
+            }
+            Place::Cuda => {}
         }
         let cuda = self.cuda.clone().ok_or_else(|| Error::other("no way to the encoder"))?;
         if self.linked.is_none() {
             self.linked = Some(cuda.textures([self.out[0].texture, self.out[1].texture])?);
         }
         cuda.take(self.linked.as_mut().unwrap(), out)
+    }
+
+    /// Copy the two parts into the planes of a surface.
+    fn fill(&self, planes: &[av::Plane]) -> Result<()> {
+        const READ: c_uint = 0x8ca8;
+        const COLOURS: c_uint = 0x4000;
+        const NEAREST: c_uint = 0x2600;
+        if planes.len() != 2 {
+            return Err(Error::other(format!("the surface has {} planes, not 2", planes.len())));
+        }
+        for (s, p) in self.out.iter().zip(planes) {
+            let t = self.shared(s.size, p.fourcc, p.modifier, &[(p.fd, p.offset, p.pitch)], "the surface of the encoder")?;
+            let (w, h) = (s.size.0 as c_int, s.size.1 as c_int);
+            let r = self.aim(self.look, t);
+            unsafe {
+                if r.is_ok() {
+                    (self.gl.glBindFramebuffer)(READ, s.frame);
+                    (self.gl.glBlitFramebuffer)(0, 0, w, h, 0, 0, w, h, COLOURS, NEAREST);
+                }
+                (self.gl.glDeleteTextures)(1, &t);
+            }
+            r?;
+        }
+        // The encoder does not wait for OpenGL on each driver.
+        unsafe { (self.gl.glFinish)() };
+        self.ok("the way to the surface of the encoder")
     }
 
     /// Copy the two parts to RAM. Each has a format, a place, and the bytes from one line to the next there.
@@ -644,13 +729,26 @@ impl Card {
         self.ok("the way to the RAM")
     }
 
-    /// Does the way to the encoder give the same picture as the way to the RAM? It must follow `convert` with `out.card`.
+    /// Does the way to the encoder give the same picture as the way to the RAM? It must follow `convert` with this `out`.
     pub fn same_there(&self, out: &Picture) -> Result<()> {
-        let Some(cuda) = &self.cuda else { return Ok(()) };
         let n = out.w * out.h;
         let mut two = [vec![0u8; n * 3 / 2], vec![0u8; n * 3 / 2]];
-        let ram = |v: &mut Vec<u8>| Picture { y: v.as_mut_ptr(), uv: unsafe { v.as_mut_ptr().add(n) }, strides: (out.w, out.w), w: out.w, h: out.h, card: false };
-        cuda.move_picture(out, &ram(&mut two[0]))?;
+        let ram = |v: &mut Vec<u8>| Picture { y: v.as_mut_ptr(), uv: unsafe { v.as_mut_ptr().add(n) }, strides: (out.w, out.w), w: out.w, h: out.h, at: Place::Ram };
+        match (out.at, &self.cuda) {
+            (Place::Cuda, Some(cuda)) => cuda.move_picture(out, &ram(&mut two[0]))?,
+            (Place::Surface(s), _) => {
+                let f = av::Frame::nv12(out.w as u32, out.h as u32)?;
+                // Safe: both are frames that live, and the copy has this size.
+                unsafe {
+                    av::transfer(f.surface(), s)?;
+                    for y in 0..out.h * 3 / 2 {
+                        let (p, from) = if y < out.h { (0, y) } else { (1, y - out.h) };
+                        std::ptr::copy_nonoverlapping(f.data[p].add(from * f.linesize[p] as usize), two[0].as_mut_ptr().add(y * out.w), out.w);
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
         let p = ram(&mut two[1]);
         self.read(&self.out, [(RED, p.y, out.w), (RG, p.uv, out.w)])?;
         if two[0] == two[1] { Ok(()) } else { Err(Error::other("the copy for the encoder is not the same picture")) }
@@ -735,7 +833,7 @@ mod tests {
     }
 
     fn picture(v: &mut [u8], w: usize, h: usize) -> Picture {
-        Picture { y: v.as_mut_ptr(), uv: unsafe { v.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, card: false }
+        Picture { y: v.as_mut_ptr(), uv: unsafe { v.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, at: Place::Ram }
     }
 
     #[test]
@@ -820,7 +918,7 @@ mod tests {
         let Some(cuda) = c.cuda.clone() else { return println!("no CUDA here, so there is no test: {}", c.no_cuda) };
         for (w, h) in [(576, 360), (640, 400), (430, 270)] {
             let f = crate::av::Frame::on_card(&crate::av::Buffer::pool(&cuda.device, w as u32, h as u32, 2).unwrap()).unwrap();
-            let there = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w, h, card: true };
+            let there = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w, h, at: Place::Cuda };
             for _ in 0..3 {
                 c.convert(&s, &there).unwrap();
                 c.same_there(&there).unwrap();
@@ -830,6 +928,33 @@ mod tests {
             assert!(cuda.move_picture(&picture(&mut a, w, h), &there).is_ok() && cuda.move_picture(&there, &picture(&mut b, w, h)).is_ok() && a == b);
             assert!(c.same_there(&there).is_err());
             println!("{w} x {h}: the same picture on the card and in RAM");
+        }
+    }
+
+    /// The way into the surface of AMD and Intel. The surface is normal memory here.
+    #[test]
+    fn into_a_surface() {
+        let _one = ONE.lock();
+        let Some(cards) = soft() else { return };
+        let data = desk(640, 400, false);
+        let fd = memory(&data);
+        let s = Shared { planes: vec![(fd.as_raw_fd(), 0, 2560)], fourcc: four(b"XR24"), modifier: LINEAR, size: (640, 400), part: (0, 0, 640, 400), turn: 0 };
+        let mut c = cards.open(&s).unwrap();
+        for (w, h) in [(576usize, 360usize), (640, 400)] {
+            let mut ram = vec![0u8; w * h * 3 / 2];
+            c.convert(&s, &picture(&mut ram, w, h)).unwrap();
+            // Lines with 704 bytes, and the colour behind some more lines, as drivers do it.
+            let (pitch, colour) = (704, 704 * 416);
+            let to = memory(&vec![7; colour + pitch * 208]);
+            let plane = |offset: usize, f: &[u8; 4]| av::Plane { fd: to.as_raw_fd(), offset: offset as u32, pitch: pitch as u32, modifier: LINEAR, fourcc: four(f) };
+            c.fill(&[plane(0, b"R8  "), plane(colour, b"GR88")]).unwrap();
+            let mut got = vec![0u8; colour + pitch * 208];
+            assert_eq!(unsafe { libc::pread(to.as_raw_fd(), got.as_mut_ptr() as *mut c_void, got.len(), 0) }, got.len() as isize);
+            assert!((0..h).all(|y| got[y * pitch..][..w] == ram[y * w..][..w]), "brightness");
+            assert!((0..h / 2).all(|y| got[colour + y * pitch..][..w] == ram[(h + y) * w..][..w]), "colour");
+            // Nothing beside it changed.
+            assert!((0..h).all(|y| got[y * pitch + w..(y + 1) * pitch].iter().all(|b| *b == 7)));
+            assert!(c.fill(&[plane(0, b"R8  ")]).is_err());
         }
     }
 }

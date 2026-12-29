@@ -241,8 +241,14 @@ unsafe impl Send for Reel {}
 unsafe impl Sync for Reel {}
 
 impl Reel {
+    /// The border on each side: 2.5 % of the video. In a window with 700 points these are 17, enough for corners with a radius
+    /// of 50.
+    pub fn border(w: usize, h: usize) -> usize {
+        (w.max(h) / 40 + 2).next_multiple_of(2)
+    }
+
     pub fn new(w: usize, h: usize, count: usize) -> Result<Reel> {
-        let pad = (w.max(h) / 20 + 2).next_multiple_of(2);
+        let pad = Self::border(w, h);
         // Safe: plain system calls. The memory is only there when somebody writes to it.
         unsafe {
             let fd = libc::memfd_create(c"openclip-film".as_ptr(), libc::MFD_CLOEXEC);

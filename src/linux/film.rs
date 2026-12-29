@@ -10,7 +10,7 @@
 //!   transparent (`opacity` in Hyprland, or while it opens) would show a dark frame around the clip and below its title.
 
 use super::*;
-use crate::media::{Core, EDGE, Reel};
+use crate::media::{Core, Reel};
 use crate::paint::Q;
 use sctk::dispatch2::Dispatch2;
 use sctk::reexports::client::protocol::{wl_buffer, wl_buffer::WlBuffer, wl_shm_pool::WlShmPool, wl_subsurface::WlSubsurface};
@@ -20,22 +20,29 @@ pub struct Film {
     pub surface: WlSurface,
     sub: WlSubsurface,
     viewport: WpViewport,
-    /// The pictures of the open clip, as the compositor knows them.
-    reel: Option<(Arc<Reel>, Vec<WlBuffer>)>,
+    /// The pictures of the open clip, as the compositor knows them: complete, and also without a part of the border on the left
+    /// and above. The memory is the same.
+    reel: Option<(Arc<Reel>, Vec<([usize; 2], Vec<WlBuffer>)>)>,
     /// There is a picture on the surface.
     on: bool,
     /// The compositor did not ask for the next picture yet, since this moment.
     waits: Option<Instant>,
     /// It asked just now: this is the begin of a refresh.
     fresh: bool,
-    /// Where it is, and which part of the picture.
-    place: Option<([i32; 4], [f64; 4])>,
+    place: Option<Place>,
+}
+
+/// Where the surface is in the window, and which part of the picture it shows. `less`: so many points of the border on the
+/// left and above are not in the picture that the compositor gets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Place {
+    at: [i32; 4],
+    part: [f64; 4],
+    less: [usize; 2],
 }
 
 /// After this time the compositor will not ask any more: for example nothing of the surface was visible.
 const LONG: Duration = Duration::from_millis(200);
-/// The border behind the window, in the units of the desktop. Larger than each round corner that people use.
-const BORDER: f32 = 48.0;
 
 /// For the messages of a picture: whose it is, and its number.
 struct Owner(Arc<Core>, usize);
@@ -80,18 +87,25 @@ impl Film {
 
     /// Bring a picture to the surface.
     fn show(&mut self, (reel, n): (Arc<Reel>, usize), core: Arc<Core>, shm: &Shm, qh: &QueueHandle<Shell>) {
-        let (w, h) = reel.size();
         if self.reel.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.0, &reel)) {
-            self.reel.take().iter().flat_map(|r| &r.1).for_each(|b| b.destroy());
-            let pool = shm.wl_shm().create_pool(reel.fd(), reel.bytes() as i32, qh, Quiet);
-            let all = (0..reel.count).map(|i| pool.create_buffer((i * reel.one()) as i32, w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888, qh, Owner(core.clone(), i))).collect();
-            pool.destroy();
-            self.reel = Some((reel.clone(), all));
+            self.forget();
+            self.reel = Some((reel.clone(), vec![]));
             self.place = None;
         }
-        self.surface.attach(Some(&self.reel.as_ref().unwrap().1[n]), 0, 0);
-        let (from, more) = ((reel.pad - EDGE) as i32, 2 * EDGE as i32);
-        self.surface.damage_buffer(from, from, reel.w as i32 + more, reel.h as i32 + more);
+        let less = self.place.map_or([0, 0], |p| p.less);
+        let all = &mut self.reel.as_mut().unwrap().1;
+        let i = all.iter().position(|b| b.0 == less).unwrap_or_else(|| {
+            let (w, h) = reel.size();
+            let pool = shm.wl_shm().create_pool(reel.fd(), reel.bytes() as i32, qh, Quiet);
+            let from = |i: usize| (i * reel.one() + (less[1] * w + less[0]) * 4) as i32;
+            // Without the last line of the border: the lines are complete ones, so the last one would end after the memory.
+            let one = |i| pool.create_buffer(from(i), (w - less[0]) as i32, (h - less[1] - 1) as i32, w as i32 * 4, wl_shm::Format::Argb8888, qh, Owner(core.clone(), i));
+            all.push((less, (0..reel.count).map(one).collect()));
+            pool.destroy();
+            all.len() - 1
+        });
+        self.surface.attach(Some(&all[i].1[n]), 0, 0);
+        self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         if self.place.is_none() {
             // Until the window has its hole, this is one point behind it.
             self.viewport.set_source(reel.pad as f64, reel.pad as f64, 1.0, 1.0);
@@ -102,36 +116,25 @@ impl Film {
         (self.on, self.waits) = (true, Some(Instant::now()));
     }
 
-    /// The hole of the window is at `q`, in the units of the desktop, and `part` of it is visible.
-    fn put(&mut self, q: Q, part: Q, window: (u32, u32)) {
-        let Some((reel, _)) = &self.reel else { return };
-        let k = (reel.w as f32 / (q.r - q.l), reel.h as f32 / (q.b - q.t));
-        // It never comes out behind the window.
-        let more = |k: f32| BORDER.min(reel.pad as f32 / k - 2.0).max(0.0);
-        let (mx, my) = (more(k.0), more(k.1));
-        let l = (part.l - mx).max(0.0).floor() as i32;
-        let t = (part.t - my).max(0.0).floor() as i32;
-        let r = (part.r + mx).min(window.0 as f32).ceil() as i32;
-        let b = (part.b + my).min(window.1 as f32).ceil() as i32;
-        if r <= l || b <= t {
-            return;
+    /// The hole of the window is at `q`, in the units of the desktop, and `part` of it is visible. True: the surface moves, and
+    /// needs its picture one more time.
+    fn put(&mut self, q: Q, part: Q, window: (u32, u32)) -> bool {
+        let Some((reel, _)) = &self.reel else { return false };
+        let Some(new) = place((reel.w, reel.h, reel.pad), q, part, window) else { return false };
+        if self.place == Some(new) {
+            return false;
         }
-        // The compositor ends the connection when this goes over the edge. It has 8 bits behind the point.
-        let cut = |v: f64| (v * 256.0).floor() / 256.0;
-        let side = |from: i32, to: i32, zero: f32, k: f32, all: usize| {
-            let a = cut((reel.pad as f64 + (from as f64 - zero as f64) * k as f64).clamp(0.0, all as f64 - 1.0));
-            (a, cut(((to - from) as f64 * k as f64).min(all as f64 - a)).max(1.0 / 256.0))
-        };
-        let (w, h) = reel.size();
-        let ((x, sw), (y, sh)) = (side(l, r, q.l, k.0, w), side(t, b, q.t, k.1, h));
-        let new = Some(([l, t, r - l, b - t], [x, y, sw, sh]));
-        if self.place != new {
-            self.place = new;
-            self.sub.set_position(l, t);
-            self.viewport.set_source(x, y, sw, sh);
-            self.viewport.set_destination(r - l, b - t);
-            self.surface.commit();
-        }
+        self.place = Some(new);
+        let ([l, t, w, h], [x, y, sw, sh]) = (new.at, new.part);
+        self.sub.set_position(l, t);
+        self.viewport.set_source(x, y, sw, sh);
+        self.viewport.set_destination(w, h);
+        true
+    }
+
+    /// Nobody needs the pictures of this clip any more.
+    fn forget(&mut self) {
+        self.reel.take().iter().flat_map(|r| &r.1).flat_map(|b| &b.1).for_each(|b| b.destroy());
     }
 
     /// Take the picture away.
@@ -142,6 +145,35 @@ impl Film {
             (self.on, self.waits, self.place) = (false, None, None);
         }
     }
+}
+
+/// The place for a hole at `q`. `reel`: the size of the video, and the border around it. None: nothing is visible.
+///
+/// The part begins with the corner of the picture, or less than one unit after it. Hyprland (0.57) forgets the begin of the part
+/// when it calculates what to draw again. With a begin further inside, a strip on the left and one above kept what was there
+/// before, down to the first lines of the clip in a large window. So a hole near the edge of the window gets a picture with
+/// less border, and not a part of the complete one.
+fn place((w, h, pad): (usize, usize, usize), q: Q, see: Q, window: (u32, u32)) -> Option<Place> {
+    // The compositor ends the connection when this goes over the edge. It has 8 bits behind the point.
+    let cut = |v: f64| (v * 256.0).floor() / 256.0;
+    let side = |a: f32, b: f32, see: [f32; 2], end: u32, n: usize| {
+        let k = n as f64 / (b - a) as f64;
+        // A menu or the edge of the page can cover a part of the video, for example while the page moves.
+        let hidden = see[0] > a + 1.0;
+        let first = |less: usize| if hidden { see[0].floor() as f64 } else { (a as f64 - (pad - less) as f64 / k).ceil() };
+        // Two units of border are enough that nothing of the clip is missing. At the edge itself there is no border.
+        let units = |u: f64| pad.saturating_sub((u * k).ceil() as usize);
+        let steps = [0, pad / 4, pad / 2, pad * 3 / 4, units(2.0), units(1.0), pad];
+        let less = steps.into_iter().find(|s| hidden || first(*s) >= 0.0).unwrap_or(pad);
+        let from = first(less).max(0.0);
+        let to = if see[1] < b - 1.0 { see[1].ceil() as f64 } else { (b as f64 + (pad - 1) as f64 / k).floor().min(end as f64) };
+        let all = (n + 2 * pad - less - 1) as f64;
+        let x = cut(((pad - less) as f64 + (from - a as f64) * k).clamp(0.0, all - 1.0));
+        (to > from).then(|| (from as i32, (to - from) as i32, x, cut(((to - from) * k).min(all - x)).max(1.0 / 256.0), less))
+    };
+    let (l, w, x, sw, left) = side(q.l, q.r, [see.l, see.r], window.0, w)?;
+    let (t, h, y, sh, above) = side(q.t, q.b, [see.t, see.b], window.1, h)?;
+    Some(Place { at: [l, t, w, h], part: [x, y, sw, sh], less: [left, above] })
 }
 
 impl Shell {
@@ -184,7 +216,13 @@ impl Shell {
         }
         let k = 1.0 / self.dense as f32;
         let part = Q { l: at[0] as f32 * k, t: at[1] as f32 * k, r: at[2] as f32 * k, b: at[3] as f32 * k };
-        f.put(Q { l: q.l * k, t: q.t * k, r: q.r * k, b: q.b * k }, part, self.size);
+        if f.put(Q { l: q.l * k, t: q.t * k, r: q.r * k, b: q.b * k }, part, self.size) {
+            // Hyprland takes a new size only together with a picture. Without this, the first picture of a clip stayed one point
+            // large, and the desktop was visible in the hole until the clip played.
+            if let Some((again, core)) = ui().player.as_ref().and_then(|p| Some((p.again()?, p.core()))) {
+                f.show(again, core, &self.shm, qh);
+            }
+        }
     }
 
     /// The same after `show`: without a hole nobody sees the video.
@@ -196,8 +234,61 @@ impl Shell {
             }
             // Without a clip nobody needs its pictures any more.
             if ui().player.is_none() {
-                f.reel.take().iter().flat_map(|r| &r.1).for_each(|b| b.destroy());
+                f.forget();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What Hyprland 0.57 draws again (`CWLSurface::computeDamage`), in the units of the desktop: the damage of the whole picture
+    /// goes through the part, but not back to its begin.
+    fn drawn_again(Place { at: [l, t, w, h], part: [x, y, sw, sh], .. }: Place) -> [f64; 4] {
+        [l as f64 + x * w as f64 / sw, t as f64 + y * h as f64 / sh, (l + w) as f64, (t + h) as f64]
+    }
+
+    #[test]
+    fn the_video_is_in_its_hole() {
+        // The size of the video, the hole and the window: the editor, the viewer, a small window, the full screen, and a wide clip.
+        let all = [
+            ((2560, 1600), [304.8, 85.6, 1842.4, 1046.4], (1935, 1210)),
+            ((2304, 1440), [304.8, 85.6, 1842.4, 1046.4], (1935, 1210)),
+            ((1728, 1080), [100.2, 62.4, 1700.7, 1062.7], (1800, 1130)),
+            ((2304, 1440), [20.0, 50.0, 500.0, 350.0], (520, 420)),
+            ((2560, 1600), [0.0, 0.0, 2048.0, 1280.0], (2048, 1280)),
+            ((1152, 720), [0.0, 0.0, 1600.0, 1000.0], (1600, 1000)),
+            // The one of the report: the clip begins 366 units from the left, and 1922 are its width.
+            ((2560, 1600), [366.0, 92.0, 2288.0, 1293.0], (2419, 1512)),
+            // Near the edge, but not on it.
+            ((2560, 1600), [7.3, 3.6, 1607.3, 1003.6], (1615, 1010)),
+            ((2560, 1080), [0.0, 86.4, 1536.0, 734.4], (1536, 960)),
+        ];
+        for ((w, h), [l, t, r, b], window) in all {
+            let (q, reel) = (Q { l, t, r, b }, (w, h, Reel::border(w, h)));
+            let p = place(reel, q, q, window).unwrap();
+            let ([x0, y0, dw, dh], [x, y, sw, sh]) = (p.at, p.part);
+            // The corners of the video are the ones of the hole.
+            let at = |v: f64, x: f64, from: i32, size: i32, part: f64| from as f64 + (v - x) * size as f64 / part;
+            let (px, py, k) = ((reel.2 - p.less[0]) as f64, (reel.2 - p.less[1]) as f64, w as f64 / (r - l) as f64);
+            for (is, want) in [(at(px, x, x0, dw, sw), l), (at(px + w as f64, x, x0, dw, sw), r), (at(py, y, y0, dh, sh), t), (at(py + h as f64, y, y0, dh, sh), b)] {
+                assert!((is - want as f64).abs() < 0.03, "{is} is not {want}");
+            }
+            // All of it is in the picture, and in the window.
+            assert!(x >= 0.0 && y >= 0.0 && x < k * 1.01 && y < k * 1.01 && x + sw <= w as f64 + reel.2 as f64 + px && y + sh <= h as f64 + reel.2 as f64 + py);
+            assert!(x0 >= 0 && y0 >= 0 && x0 + dw <= window.0 as i32 && y0 + dh <= window.1 as i32);
+            // Everything of the video is drawn again, and the border is large enough for round corners.
+            let d = drawn_again(p);
+            assert!(d[0] <= l as f64 + 0.001 && d[1] <= t as f64 + 0.001 && d[2] >= r as f64 && d[3] >= b as f64, "{d:?} for {:?}", [l, t, r, b]);
+            assert!(l < 20.0 || (px / k >= 11.0 && py / k >= 11.0), "{p:?}");
+        }
+        // The page moves, and only a part is visible.
+        let q = Q { l: 100.0, t: -200.0, r: 900.0, b: 300.0 };
+        let Place { at: [l, t, _, h], part: [_, y, _, sh], .. } = place((1600, 1000, 42), q, Q { t: 40.0, ..q }, (1000, 700)).unwrap();
+        assert!((l, t) == (80, 40) || (l, t) == (79, 40), "{l} {t}");
+        assert!((y - (42.0 + 240.0 * 2.0)).abs() < 0.01 && (sh / h as f64 - 2.0).abs() < 0.01);
+        assert!(place((1600, 1000, 42), q, Q { t: 300.0, b: 200.0, ..q }, (1000, 700)).is_none());
     }
 }

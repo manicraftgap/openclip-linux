@@ -77,9 +77,8 @@ mod pw;
 #[path = "linux/wires.rs"]
 mod wires;
 
-// The window, and what only the window needs. Not on Linux yet. dust.rs, icons.rs and motion.rs have no Windows code.
-#[cfg(windows)]
 mod discord;
+// The window, and what only the window needs. On Linux it is in a program of its own, see gui.rs.
 #[cfg(windows)]
 mod dust;
 #[cfg(windows)]
@@ -233,6 +232,10 @@ fn main() {
         STAMPS.store(true, Ordering::Relaxed);
         return test_mode(&args);
     }
+    // The helper process of the Discord status.
+    if args.first().is_some_and(|a| a == "--cover") && args.len() == 3 {
+        std::process::exit(!discord::helper(&args[1], &args[2]) as i32);
+    }
     // A question to the recorder that runs. This must be fast: a key waits for it.
     if let Some(code) = ipc::client(&args) {
         std::process::exit(code);
@@ -278,7 +281,7 @@ fn main() {
     } else if args.first().map_or(false, |a| a == "--toast") {
         toast::run(args.get(1).map_or("", |s| s), args.get(2).map(PathBuf::from));
     } else if args.first().map_or(false, |a| a == "--cover") && args.len() == 3 {
-        discord::helper(&args[1], &args[2]);
+        let _ = discord::helper(&args[1], &args[2]);
     } else if args.first().map_or(false, |a| a == "--tidy") {
         tidy::run();
     } else if args.first().map_or(false, |a| a == "--tray") {

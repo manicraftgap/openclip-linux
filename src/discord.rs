@@ -1,18 +1,26 @@
 //! The status in Discord: the picture of the game, with the logo of OpenClip in the corner.
 //!
-//! Discord on this PC listens at a named pipe. The recorder keeps that connection open, because Discord
+//! Discord on this PC listens at a named pipe, and on Linux at a socket. The recorder keeps that connection open, because Discord
 //! removes the status when it closes. The address of the game picture comes from the public list of games
 //! that Discord has. That list is large, so a short helper process (`openclip.exe --cover`) reads it,
 //! one time for each new game, and keeps the address in `openclip-covers.txt`.
 
+#[cfg(windows)]
 use crate::app::{WINDOW_CLASS, WM_APP_COMMAND};
 use crate::settings::Settings;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+
+#[cfg(windows)]
+type Pipe = std::fs::File;
+#[cfg(target_os = "linux")]
+type Pipe = std::os::unix::net::UnixStream;
 
 /// "Open Clip" at Discord. Its picture `openclip` is the logo.
 const APP: &str = "1533544527766229113";
@@ -44,7 +52,7 @@ impl Status {
 
 fn run(rx: Receiver<Option<Playing>>) {
     let mut want: Option<Playing> = None;
-    let mut pipe: Option<std::fs::File> = None;
+    let mut pipe: Option<Pipe> = None;
     loop {
         // Without a new state: look from time to time if Discord started, or started again.
         match rx.recv_timeout(Duration::from_secs(if want.is_some() { 20 } else { 3600 })) {
@@ -92,9 +100,31 @@ fn short(t: &str) -> String {
     t.chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
-fn connect() -> Option<std::fs::File> {
+#[cfg(windows)]
+fn open(i: usize) -> Option<Pipe> {
+    std::fs::File::options().read(true).write(true).open(format!("\\\\.\\pipe\\discord-ipc-{i}")).ok()
+}
+
+/// The folders for the socket. A Flatpak or a Snap sees only its own one. Vesktop and other clients use the same names.
+#[cfg(target_os = "linux")]
+fn folders() -> Vec<PathBuf> {
+    let run = crate::os::runtime_file("");
+    let more = ["", "app/com.discordapp.Discord", "app/com.discordapp.DiscordCanary", "app/dev.vencord.Vesktop", ".flatpak/com.discordapp.Discord/xdg-run", ".flatpak/dev.vencord.Vesktop/xdg-run", "snap.discord"];
+    more.iter().map(|m| run.join(m)).chain([PathBuf::from("/tmp")]).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn open(i: usize) -> Option<Pipe> {
+    let f = folders().into_iter().find_map(|d| Pipe::connect(d.join(format!("discord-ipc-{i}"))).ok())?;
+    // A program that does not answer must not stop the next state for ever.
+    let time = Some(Duration::from_secs(10));
+    f.set_read_timeout(time).and(f.set_write_timeout(time)).ok()?;
+    Some(f)
+}
+
+fn connect() -> Option<Pipe> {
     (0..10).find_map(|i| {
-        let mut f = std::fs::File::options().read(true).write(true).open(format!("\\\\.\\pipe\\discord-ipc-{i}")).ok()?;
+        let mut f = open(i)?;
         send(&mut f, 0, &format!("{{\"v\":1,\"client_id\":\"{APP}\"}}")).ok()?;
         answer(&mut f).ok()?;
         Some(f)
@@ -171,19 +201,36 @@ pub fn cover(game: &str) -> Option<String> {
     std::fs::read_to_string(file()).ok()?.lines().rev().find_map(|l| l.split_once('=').filter(|x| x.0 == key).map(|x| x.1.to_string()))
 }
 
-/// The helper process: find the picture, write it to the file and tell the recorder.
-pub fn helper(game: &str, exe: &str) {
-    let Some(url) = find(game, exe) else { return };
+/// The helper process: find the picture, write it to the file and tell the recorder. False: there is none.
+pub fn helper(game: &str, exe: &str) -> bool {
+    let Some(url) = find(game, exe) else { return false };
     let line = format!("{}={url}\r\n", crate::games::key(game));
     let _ = std::fs::File::options().append(true).create(true).open(file()).and_then(|mut f| f.write_all(line.as_bytes()));
+    // On Linux the recorder waits for the end of this process.
+    #[cfg(windows)]
     unsafe {
         if let Ok(h) = FindWindowW(WINDOW_CLASS, None) {
             let _ = PostMessageW(h, WM_APP_COMMAND, WPARAM(crate::app::CMD_COVER), LPARAM(0));
         }
     }
+    true
+}
+
+/// Start the helper process, and tell the recorder when there is a picture.
+#[cfg(target_os = "linux")]
+pub fn ask_cover(game: &str, exe: &str) {
+    let Ok(me) = std::env::current_exe() else { return };
+    let mut c = std::process::Command::new(me);
+    crate::ask::with_signals(c.args(["--cover", game, exe])).stdin(std::process::Stdio::null());
+    std::thread::spawn(move || {
+        if c.status().is_ok_and(|s| s.success()) {
+            crate::os::post(1, crate::app::WM_APP_COMMAND, crate::app::CMD_COVER);
+        }
+    });
 }
 
 /// The helper process: once per week, write the programs of all known games to a small file for `games::judge`.
+#[cfg(windows)]
 pub fn save_known() {
     let path = crate::games::known_path();
     let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -202,6 +249,7 @@ pub fn save_known() {
 
 /// One line for each Windows program of a game: the end of its path, `|`, the name of the game.
 /// The list also has tools, for example Krita and 3DMark. They have no theme such as "Action".
+#[cfg(any(windows, test))]
 fn known_games(list: &[u8]) -> String {
     let mut out = String::new();
     let (mut name, mut theme, mut files) = (String::new(), false, vec![]);
@@ -375,6 +423,7 @@ mod tests {
     }
 
     /// The real list, from a file: OPENCLIP_TEST_LIST. The result goes to the place where OpenClip looks for it.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn real_known_games() {
@@ -385,6 +434,7 @@ mod tests {
     }
 
     /// Needs the internet: load the list as the helper process does.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn real_download() {
@@ -411,6 +461,49 @@ mod tests {
         assert!(old.contains(r#""details":"Say \"Hi\"","state":"Clipping with OpenClip""#) && !old.contains("\"name\""));
         let none = activity(&Playing { cover: String::new(), ..p }, true);
         assert!(none.contains("\"large_image\":\"openclip\"") && !none.contains("small_image"));
+    }
+
+    /// A stand-in for Discord: `titles` = it shows the name of the game as the title. It returns what it gets.
+    #[cfg(target_os = "linux")]
+    fn stand_in(titles: bool, socket: std::os::unix::net::UnixStream) -> Vec<(u32, String)> {
+        let (mut f, mut got) = (socket, vec![]);
+        loop {
+            let mut h = [0u8; 8];
+            if f.read_exact(&mut h).is_err() {
+                return got;
+            }
+            let n = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+            let mut b = vec![0; n(4) as usize];
+            f.read_exact(&mut b).unwrap();
+            let t = String::from_utf8(b).unwrap();
+            if n(0) == 0 {
+                // First it asks if we are there.
+                send(&mut f, 3, "{}").unwrap();
+                send(&mut f, 1, r#"{"cmd":"DISPATCH","evt":"READY"}"#).unwrap();
+            } else if n(0) == 1 {
+                let name = texts(t.as_bytes()).into_iter().find(|x| x.1 == "name").map_or("Open Clip".into(), |x| x.2);
+                let name = if titles { quote(&name) } else { "\"Open Clip\"".into() };
+                send(&mut f, 1, &format!(r#"{{"cmd":"SET_ACTIVITY","data":{{"name":{name}}},"evt":null}}"#)).unwrap();
+            }
+            got.push((n(0), t));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn talk_with_discord() {
+        for titles in [true, false] {
+            let (mut us, them) = Pipe::pair().unwrap();
+            let t = std::thread::spawn(move || stand_in(titles, them));
+            send(&mut us, 0, "{}").unwrap();
+            assert!(answer(&mut us).unwrap().contains("READY"));
+            tell(&mut us, &Playing { game: "Minecraft".into(), since: 5, cover: String::new() }).unwrap();
+            drop(us);
+            let got = t.join().unwrap();
+            // The greeting, the answer to its question, and the status: one more time when it does not show the title.
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), if titles { vec![0, 4, 1] } else { vec![0, 4, 1, 1] });
+            assert!(got.last().unwrap().1.contains(if titles { r#""name":"Minecraft""# } else { r#""details":"Minecraft""# }));
+        }
     }
 
     /// Needs the internet: the picture of each game in OPENCLIP_TEST_GAMES, with `;` between them.

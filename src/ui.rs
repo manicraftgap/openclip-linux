@@ -843,7 +843,11 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, hwnd: isize, wanted: Arc<Atom
                 Job::Cut(p, a, b, how, over) => {
                     let new = media::trim(&p, a, b, &how, over);
                     match &new {
-                        Ok(_) => crate::log::note(format!("Cut saved: {:.1} s, {}", b - a, if over { "over the old clip" } else { "as a new clip" })),
+                        Ok(_) => {
+                            // The end of the clip is a very large number.
+                            let what = if b > 1e8 { format!("from {a:.1} s to the end") } else { format!("{:.1} s", b - a) };
+                            crate::log::note(format!("Cut saved: {what}, {}", if over { "over the old clip" } else { "as a new clip" }))
+                        }
                         Err(e) => crate::log::fault(format!("Cut not saved: {e}")),
                     }
                     Done::Cut(p, new.ok(), over)
@@ -3288,7 +3292,7 @@ impl Ui {
             (0, "After a save", &[(icons::BELL, "Popup"), (icons::MUSIC, "Sound")]),
             (1, "Sound", &[(icons::VOLUME, "Desktop sound"), (icons::HEADSET, "Sound device"), (icons::MICROPHONE, "Microphone"), (icons::ADJUSTMENTS_HORIZONTAL, "Microphone device")]),
             (1, "Clips", &[(icons::TAG, "Clip names"), (icons::CURSOR_TEXT, "Text"), (icons::CALENDAR, "Date"), (icons::EYE, "Example"), (icons::FOLDER, "Folder"), (icons::DEVICE_GAMEPAD_2, "A folder for each game"), (icons::BRAND_DISCORD, "Discord limit"), (icons::CHART_BAR, "Used space"), (icons::DATABASE, "Storage limit")]),
-            (1, "Program", &[(icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
+            (1, "Program", &[(icons::BRAND_DISCORD, "Discord status"), (icons::DOWNLOAD, "Version"), (icons::CHART_BAR, "Technical values"), (icons::FILE_TEXT, "Log")]),
         ];
         #[cfg(windows)]
         let groups: [(usize, &str, &[(&'static str, &str)]); 9] = [

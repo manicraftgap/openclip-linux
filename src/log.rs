@@ -299,9 +299,10 @@ fn facts(s: &Settings) -> Vec<(&'static str, String)> {
         ("Popup, sound, folders for games", [s.popup, s.sound, s.folders].map(on).join(", ")),
         ("Discord status, updates", [s.discord, s.updates].map(on).join(", ")),
     ];
-    // There the keys belong to the compositor, and nothing talks to Discord or GitHub.
+    // There the keys belong to the compositor, and the updates to the package manager.
     if cfg!(target_os = "linux") {
         v.retain(|f| !["Keys", "Recording key", "Discord status, updates"].contains(&f.0));
+        v.push(("Discord status", on(s.discord)));
         v.insert(0, ("Clip, replay", format!("{} s, {} s", s.clip_seconds, s.longest())));
     }
     v

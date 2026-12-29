@@ -22,6 +22,16 @@ impl State {
     }
 }
 
+/// Load a page with `curl`. This program itself does not speak HTTPS: only the Discord status needs it, for the picture of a game.
+#[allow(dead_code)]
+pub fn load(url: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let mut c = std::process::Command::new("curl");
+    c.args(["--silent", "--fail", "--location", "--proto", "=https", "--compressed", "--max-time", "60", "--max-filesize", "100M", "--", url]);
+    let o = crate::ask::with_signals(&mut c).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output()?;
+    if o.status.success() && !o.stdout.is_empty() { Ok(o.stdout) } else { Err(Error::new(ErrorKind::Other, "no answer")) }
+}
+
 #[allow(dead_code)]
 pub fn look() -> State {
     State::Unknown

@@ -8,9 +8,9 @@
 //! picture for the encoder there. When the compositor or the card cannot do that, the picture comes in RAM (`MemFd`), and
 //! nv12.rs does the same work on the processor. `openclip --status` and the log say which one it is.
 
-use crate::card::{Card, Cards, Shared};
-use crate::cuda::Cuda;
-use crate::nv12::{self, Converter, Image, Order, Picture};
+use crate::av::{Buffer, Frame};
+use crate::card::{Card, Cards, Device, Shared};
+use crate::nv12::{self, Converter, Image, Order, Picture, Place};
 use crate::os::now;
 use crate::pw::{self, sys, Link};
 use crate::shape::out_size;
@@ -192,8 +192,8 @@ pub struct Capture {
     link: Link,
     view: Rc<RefCell<View>>,
     converter: Converter,
-    /// The way from the card of the screen to NVENC, when both are the same one.
-    pub device: Option<Rc<Cuda>>,
+    /// The way from the card of the screen to its encoder.
+    pub device: Option<Device>,
     /// For Windows only. Here is never a copy.
     pub direct: bool,
     /// How often the first picture came in another way. For Windows only.
@@ -521,21 +521,29 @@ impl Capture {
         let (w, h) = (self.out_w as usize, self.out_h as usize);
         let card = v.card(&s)?;
         let mut ram = vec![0u8; w * h * 3 / 2];
-        card.convert(&s, &Picture { y: ram.as_mut_ptr(), uv: unsafe { ram.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, card: false })?;
-        if let Some(cuda) = card.cuda.clone() {
-            let mut same = || {
-                let f = crate::av::Frame::on_card(&crate::av::Buffer::pool(&cuda.device, w as u32, h as u32, 1)?)?;
-                let p = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w, h, card: true };
-                card.convert(&s, &p)?;
-                card.same_there(&p)
-            };
-            match same() {
-                Ok(()) => self.device = Some(cuda),
-                Err(e) => (card.cuda, card.no_cuda) = (None, e.to_string()),
+        let (cuda, node) = (card.cuda.clone(), card.node.clone());
+        card.convert(&s, &Picture { y: ram.as_mut_ptr(), uv: unsafe { ram.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, at: Place::Ram })?;
+        // A picture of the encoder must get the same.
+        let mut same = |pool: Buffer, at: fn(&Frame) -> Place| {
+            let f = Frame::on_card(&pool)?;
+            let p = Picture { y: f.data[0], uv: f.data[1], strides: (f.linesize[0] as usize, f.linesize[1] as usize), w, h, at: at(&f) };
+            card.convert(&s, &p)?;
+            card.same_there(&p)
+        };
+        let (pw, ph) = (w as u32, h as u32);
+        let r = if let Some(cuda) = cuda {
+            Buffer::pool(&cuda.device, pw, ph, 1).and_then(|p| same(p, |_| Place::Cuda)).map(|_| Device::Cuda(cuda))
+        } else if let Some(node) = node {
+            Buffer::card(&node).and_then(|c| Buffer::pool(&c, pw, ph, 1)).and_then(|p| same(p, |f| Place::Surface(f.surface()))).map(|_| Device::Render(node))
+        } else {
+            Err(Error::other(card.no_cuda.clone()))
+        };
+        match r {
+            Ok(d) => self.device = Some(d),
+            Err(e) => {
+                card.cuda = None;
+                crate::log::note(format!("The small pictures go through RAM to the encoder: {e}"));
             }
-        }
-        if !card.no_cuda.is_empty() {
-            crate::log::note(format!("The small pictures go through RAM to the encoder: {}", card.no_cuda));
         }
         crate::stamp("card tried");
         Ok(())
@@ -651,16 +659,16 @@ impl Capture {
             (None, Some((data, w, h, order))) => c.convert(&Image { data, stride: w * 4, w: *w, h: *h, order: *order, turn: 0 }, out),
             _ => nv12::black(out),
         };
-        if !target.card {
+        if target.at == Place::Ram {
             write(target);
             return Ok(());
         }
         // The encoder waits for a picture on its card, but this one is in RAM.
         let (w, h) = (target.w, target.h);
         let mut ram = vec![0u8; w * h * 3 / 2];
-        let ram = Picture { y: ram.as_mut_ptr(), uv: unsafe { ram.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, card: false };
+        let ram = Picture { y: ram.as_mut_ptr(), uv: unsafe { ram.as_mut_ptr().add(w * h) }, strides: (w, w), w, h, at: Place::Ram };
         write(&ram);
-        self.device.as_ref().map_or(Ok(()), |d| d.move_picture(&ram, target))
+        self.device.as_ref().map_or(Ok(()), |d| d.upload(&ram, target))
     }
 }
 
