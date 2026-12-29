@@ -1,221 +1,35 @@
-//! What the window needs from a clip: pictures of it, and the way to its file. The recorder does not have this module: it
-//! has only `files` (media.rs), and this one takes that over.
+//! What the window needs from a clip: pictures of it, a player, a cut, and the way to its file. The recorder does not have
+//! this module: it has only `files` (media.rs), and this one takes that over.
 //!
-//! cut.rs knows where the frames are in the file, and libavcodec decodes them. So there is no libavformat and no second
-//! index of the file: what the window shows is what a cut takes.
+//! The player has three threads. `watch` decodes pictures (eyes.rs) and keeps some of them ready. `listen` decodes the sound
+//! (ears.rs) and keeps 0.2 s of it ready. speaker.rs gives the sound to PipeWire, and says when it is really heard: that is
+//! the clock. The window takes each picture when its time comes (`pick`), so it never waits for one of them.
 //!
-//! Not here yet: `Player` shows the picture at each place, but it does not play, and there is no sound. `trim`, `levels` and
-//! the copy for Discord come with the editor. See "Phase 2" in `docs/linux.md`.
+//! The pictures go to the compositor on a surface of their own below the window: see `Film` in shell.rs. Where that is not
+//! possible, and for the pictures for review, `Player::frame` has each picture and the window draws it.
 
 #[path = "media.rs"]
 mod files;
 pub use files::*;
+#[path = "trim.rs"]
+mod trim;
+pub use trim::trim;
 
-use crate::av::{self, ff};
-use crate::cut::{Reader, Sound};
+use crate::audio::RATE;
+pub use crate::ears::levels;
+use crate::ears::{Ear, Ears, Point};
+pub use crate::eyes::{each_frame, thumb, Reel};
+use crate::eyes::Eyes;
 use crate::gfx::Img;
+use crate::os::{now, Waker};
+use crate::speaker::{Clock, Tape};
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-
-/// Decodes single pictures of a clip.
-struct Eyes {
-    clip: Reader,
-    coder: av::Coder,
-    frame: av::Frame,
-    /// The next frame of the file for the decoder. None: it must start at a keyframe.
-    next: Option<usize>,
-}
-
-impl Eyes {
-    fn open(path: &Path) -> Result<Eyes> {
-        use ff::AVCodecID::*;
-        let clip = Reader::open(path)?;
-        let (name, header) = clip.format();
-        let mut coder = av::Coder::decoder(match &name {
-            b"avc1" | b"avc3" => AV_CODEC_ID_H264,
-            b"hvc1" | b"hev1" => AV_CODEC_ID_HEVC,
-            b"av01" => AV_CODEC_ID_AV1,
-            b"vp09" => AV_CODEC_ID_VP9,
-            _ => return Err(Error::new(ErrorKind::Unsupported, format!("no decoder for {}", String::from_utf8_lossy(&name)))),
-        })?;
-        if !header.is_empty() {
-            coder.set_header(&header)?;
-        }
-        // Parts of one picture at the same time. Whole pictures at the same time would come out later.
-        coder.thread_type = ff::FF_THREAD_SLICE as i32;
-        coder.thread_count = 0;
-        coder.open(&[])?;
-        Ok(Eyes { clip, coder, frame: av::Frame::new()?, next: None })
-    }
-
-    /// Decode frame `i` of the file into `frame`. `go_on` is asked before each frame.
-    fn decode(&mut self, i: usize, go_on: &dyn Fn() -> bool) -> Result<bool> {
-        let key = self.clip.key(i);
-        let mut n = match self.next.take() {
-            // The decoder is on the way there already.
-            Some(n) if n > key && n <= i => n,
-            _ => {
-                self.coder.flush();
-                key
-            }
-        };
-        loop {
-            if !go_on() {
-                return Ok(false);
-            }
-            // With B-frames the picture comes only after some more frames of the file.
-            let data = if n < i + 32 { self.clip.read(n)? } else { None };
-            let p = data.as_deref().map(av::Packet::of).transpose()?;
-            if let Some(mut p) = p {
-                p.pts = n as i64;
-                // A damaged frame is no reason to stop: the picture after it can be good.
-                let _ = self.coder.send_packet(Some(&p));
-                n += 1;
-            } else {
-                self.coder.send_packet(None)?;
-                while self.coder.receive_frame(&mut self.frame)? {
-                    if self.frame.pts == i as i64 {
-                        return Ok(true);
-                    }
-                }
-                return Err(Error::new(ErrorKind::InvalidData, "no picture at this place"));
-            }
-            while self.coder.receive_frame(&mut self.frame)? {
-                if self.frame.pts == i as i64 {
-                    self.next = Some(n);
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    /// The picture now, not wider than `width`.
-    fn image(&self, width: u32) -> Result<Img> {
-        bgra(&self.frame, width).ok_or_else(|| Error::new(ErrorKind::Unsupported, "this form of the colours"))
-    }
-}
-
-/// The picture as BGRA. When it gets smaller, each point is the mean of all points that it covers.
-fn bgra(f: &ff::AVFrame, width: u32) -> Option<Img> {
-    use ff::AVPixelFormat::*;
-    let (w, h) = (f.width.max(0) as usize, f.height.max(0) as usize);
-    let kind = [AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P10LE].into_iter().find(|k| *k as i32 == f.format)?;
-    if w < 2 || h < 2 {
-        return None;
-    }
-    let (ow, oh) = if width as usize >= w { (w, h) } else { (width as usize, (h * width as usize / w).max(1)) };
-    let full = f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG || kind == AV_PIX_FMT_YUVJ420P;
-    // Clips of OpenClip say BT.709. Small videos of others that say nothing have the older numbers.
-    use ff::AVColorSpace::*;
-    let old = matches!(f.colorspace, AVCOL_SPC_BT470BG | AVCOL_SPC_SMPTE170M) || f.colorspace == AVCOL_SPC_UNSPECIFIED && h < 720;
-    let (kr, kb) = if old { (0.299, 0.114) } else { (0.2126, 0.0722) };
-    let (ys, cs) = if full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
-    // In 1/65536.
-    let fix = |v: f64| (v * 65536.0).round() as i32;
-    let (cy, crr, cbb) = (fix(ys), fix(2.0 * (1.0 - kr) * cs), fix(2.0 * (1.0 - kb) * cs));
-    let kg = 1.0 - kr - kb;
-    let (cgr, cgb) = (fix(2.0 * (1.0 - kr) * kr / kg * cs), fix(2.0 * (1.0 - kb) * kb / kg * cs));
-    let black = if full { 0 } else { 16 };
-    // One line of a plane as numbers of 8 bits. `skip`: the bytes from one point to the next.
-    let line = |p: usize, y: usize, n: usize, first: usize, skip: usize, out: &mut Vec<u8>| {
-        // Safe: the decoder made the plane for this size.
-        let l = unsafe { std::slice::from_raw_parts(f.data[p].offset(y as isize * f.linesize[p] as isize), f.linesize[p].unsigned_abs() as usize) };
-        out.clear();
-        if kind == AV_PIX_FMT_YUV420P10LE {
-            out.extend(l.chunks_exact(2).take(n).map(|b| (u16::from_le_bytes([b[0], b[1]]) >> 2) as u8));
-        } else if skip == 1 {
-            out.extend(&l[first..first + n]);
-        } else {
-            out.extend(l[first..].iter().step_by(skip).take(n));
-        }
-    };
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let two = kind == AV_PIX_FMT_NV12;
-    let mut px = vec![255u8; ow * oh * 4];
-    let (mut a, mut sums) = (vec![], [vec![0u32; ow], vec![0u32; ow], vec![0u32; ow]]);
-    // The points of a plane with `n` points that belong to point `i` of `o`.
-    let range = |i: usize, o: usize, n: usize| (i * n / o, ((i + 1) * n / o).max(i * n / o + 1).min(n));
-    let cells: [Vec<(usize, usize)>; 2] = [w, cw].map(|n| (0..ow).map(|x| range(x, ow, n)).collect());
-    for (oy, out) in px.chunks_exact_mut(ow * 4).enumerate() {
-        for (c, sum) in sums.iter_mut().enumerate() {
-            let (n, m) = if c == 0 { (w, h) } else { (cw, ch) };
-            let (y0, y1) = range(oy, oh, m);
-            let cells = &cells[(c > 0) as usize];
-            sum.fill(0);
-            for y in y0..y1 {
-                match (c, two) {
-                    (0, _) => line(0, y, n, 0, 1, &mut a),
-                    (_, true) => line(1, y, n, c - 1, 2, &mut a),
-                    _ => line(c, y, n, 0, 1, &mut a),
-                }
-                if ow == w && c == 0 {
-                    sum.iter_mut().zip(&a).for_each(|(s, v)| *s = *v as u32);
-                } else {
-                    sum.iter_mut().zip(cells).for_each(|(s, (x0, x1))| *s += a[*x0..*x1].iter().map(|v| *v as u32).sum::<u32>());
-                }
-            }
-            if ow != w || c > 0 {
-                sum.iter_mut().zip(cells).for_each(|(s, (x0, x1))| {
-                    let n = ((x1 - x0) * (y1 - y0)) as u32;
-                    if n > 1 {
-                        *s = (*s + n / 2) / n;
-                    }
-                });
-            }
-        }
-        for (((p, y), u), v) in out.chunks_exact_mut(4).zip(&sums[0]).zip(&sums[1]).zip(&sums[2]) {
-            let (y, u, v) = ((*y as i32 - black) * cy + 32768, *u as i32 - 128, *v as i32 - 128);
-            p[0] = ((y + cbb * u) >> 16).clamp(0, 255) as u8;
-            p[1] = ((y - cgb * u - cgr * v) >> 16).clamp(0, 255) as u8;
-            p[2] = ((y + crr * v) >> 16).clamp(0, 255) as u8;
-        }
-    }
-    Some(Img { w: ow as u32, h: oh as u32, px })
-}
-
-/// A picture of the clip for the library, `width` pixels wide, and its length in seconds.
-pub unsafe fn thumb(path: &Path, width: u32) -> (Option<Img>, Option<f64>) {
-    let len = Reader::open(path).ok().map(|r| r.len());
-    let mut v = None;
-    let r = each_frame(path, 1, width, &mut |_, i| {
-        v = Some(i);
-        true
-    });
-    if let Err(e) = r {
-        crate::log::note(format!("No picture for a clip: {e}"));
-    }
-    (v, len)
-}
-
-/// Decode `n` pictures at equal distances, `width` pixels wide. For the timeline. Each one is a keyframe, so this is fast.
-/// `sink` gets each picture at once. When it returns false, the work stops.
-pub unsafe fn each_frame(path: &Path, n: usize, width: u32, sink: &mut dyn FnMut(usize, Img) -> bool) -> Result<()> {
-    let mut e = Eyes::open(path)?;
-    let len = e.clip.len();
-    for i in 0..n {
-        let at = e.clip.at(len * (i as f64 + 0.5) / n as f64);
-        let key = e.clip.key(at);
-        e.next = None;
-        if e.decode(key, &|| true)? && !sink(i, e.image(width)?) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn later() -> Error {
-    Error::new(ErrorKind::Unsupported, "this comes with the next part of the window")
-}
-
-/// The loudness of the clip for the timeline.
-pub unsafe fn levels(_: &Path, _: usize, _: &dyn Fn() -> bool) -> Result<Vec<f32>> {
-    Err(later())
-}
-
-pub unsafe fn trim(_: &Path, _: f64, _: f64, _: &Sound, _: bool) -> Result<PathBuf> {
-    Err(later())
-}
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 /// The mouse carries a file to another program.
 pub unsafe fn carry(p: &Path) {
@@ -267,126 +81,619 @@ pub unsafe fn restore(list: &[Binned]) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
+/// The compositor can show the video on a surface below the window.
+pub static BELOW: AtomicBool = AtomicBool::new(false);
+
+/// So many pictures are ready before their time.
+const AHEAD: usize = 4;
+/// The same for the sound: blocks of 1024 points.
+const BLOCKS: usize = 10;
+const BLOCK: usize = 1024;
+/// A picture may come so many seconds too early or too late. Without this the pictures would jump to and fro between two
+/// moments when the screen and the clip have the same rate.
+const ROOM: f64 = 0.004;
+
+/// A picture that is ready.
+struct Shot {
+    time: f64,
+    /// It is the answer to a jump: it comes at once and does not wait for its time.
+    now: bool,
+    /// The number of its place in the reel. None: the picture is in `img`, else there is only a small one of it.
+    place: Option<usize>,
+    img: Img,
+}
+
+/// A piece of sound that is ready.
+struct Block {
+    /// The place of its first point in the clip.
+    at: i64,
+    used: usize,
+    /// The complete sound. After `load_parts` also game, voice and microphone.
+    lanes: Vec<Vec<Point>>,
+}
+
+#[derive(Default, PartialEq)]
+enum Sound {
+    /// Nobody looked yet, or it is on the way.
+    #[default]
+    Open,
+    On,
+    /// The clip has no sound, or no device plays it. Then the time of the PC is the clock.
+    None,
+}
+
 #[derive(Default)]
 struct State {
     /// The place that the user wants to see. Only the newest one counts.
     want: Option<f64>,
-    /// A picture is on its way.
-    works: bool,
-    got: Option<Img>,
-    len: Option<f64>,
-    broken: bool,
+    play: bool,
     end: bool,
+    /// The place while it does not play, and the place where it started.
+    at: f64,
+    since: i64,
+
+    len: Option<f64>,
+    size: (u32, u32),
+    /// A jump is on its way.
+    works: bool,
+    broken: bool,
+    /// There are no more pictures.
+    over: bool,
+    shots: VecDeque<Shot>,
+    /// The time of the newest decoded picture.
+    last: f64,
+
+    reel: Option<Arc<Reel>>,
+    /// The places in the reel that `watch` can use, the ones that the compositor reads, and the one that it shows.
+    free: Vec<usize>,
+    held: Vec<usize>,
+    shown: Option<usize>,
+
+    sound: Sound,
+    clock: Clock,
+    blocks: VecDeque<Block>,
+    /// The sound goes on from here.
+    from: Option<f64>,
+    /// There is no more sound.
+    quiet: bool,
+    listens: bool,
+    with_parts: bool,
+    volume: f32,
+    /// The volume of the last point: it goes to `volume` in small steps, so that nothing clicks.
+    soft: f32,
+    gain: f32,
+    parts: [f32; 3],
 }
 
-type Shared = Arc<(Mutex<State>, Condvar)>;
+impl State {
+    /// `watch` can make one more picture.
+    fn room(&self) -> bool {
+        self.shots.len() < AHEAD && (self.reel.is_none() || !self.free.is_empty())
+    }
 
-/// An open clip. A thread decodes, so the window never waits.
+    /// The pictures of the old place are of no use.
+    fn drop_shots(&mut self) {
+        let old: Vec<usize> = self.shots.drain(..).filter_map(|s| s.place).collect();
+        self.free.extend(old);
+    }
+
+    /// It can start: a jump is complete, and the next pictures are there.
+    fn ready(&self) -> bool {
+        self.want.is_none() && !self.works && (self.shots.len() >= 2 || self.over)
+    }
+
+    fn end_of(&self) -> f64 {
+        self.len.unwrap_or(f64::MAX)
+    }
+
+    /// The place in the clip.
+    fn pos(&self) -> f64 {
+        if self.want.is_some() || self.works || !self.play {
+            return self.at;
+        }
+        self.clock.at(now()).map_or(self.at, |t| t.max(self.at)).min(self.end_of())
+    }
+
+    fn stop(&mut self) {
+        if self.play {
+            self.at = self.pos();
+            self.play = false;
+            self.clock.stop();
+            self.blocks.clear();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Core {
+    st: Mutex<State>,
+    bell: Condvar,
+    /// Wakes the thread of the speaker.
+    waker: OnceLock<Waker>,
+}
+
+impl Core {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.st.lock().unwrap()
+    }
+
+    fn wake(&self) {
+        self.bell.notify_all();
+        if let Some(w) = self.waker.get() {
+            w.wake();
+        }
+    }
+
+    /// The compositor does not read this picture any more.
+    pub fn release(&self, n: usize) {
+        let mut s = self.state();
+        s.held.retain(|h| *h != n);
+        if s.shown != Some(n) && !s.free.contains(&n) {
+            s.free.push(n);
+        }
+        drop(s);
+        self.bell.notify_all();
+    }
+}
+
+/// An open clip. Threads do all the work, so the window never waits.
 pub struct Player {
+    /// The picture that the window has now. With a surface below the window it is only a small one, see `still`.
     pub frame: Option<Img>,
-    shared: Shared,
-    pos: std::cell::Cell<f64>,
+    core: Arc<Core>,
+    path: PathBuf,
+    news: Cell<bool>,
+    drawn: Cell<Instant>,
 }
 
 impl Player {
     /// `win` gets the message `what` for each news.
     pub fn open(path: &Path, win: crate::ui::Win, what: u32) -> Player {
-        let shared = Shared::default();
-        shared.0.lock().unwrap().want = Some(0.0);
-        let (s, path) = (shared.clone(), path.to_path_buf());
+        let core = Arc::new(Core::default());
+        {
+            let mut s = core.state();
+            (s.want, s.volume, s.soft, s.gain, s.parts) = (Some(0.0), 1.0, 1.0, 1.0, [1.0; 3]);
+        }
+        let (c, file) = (core.clone(), path.to_path_buf());
         std::thread::spawn(move || {
-            let tell = |f: &dyn Fn(&mut State)| {
-                f(&mut s.0.lock().unwrap());
-                crate::ui::tell(win, what);
-            };
-            if let Err(e) = watch(&path, &s, &tell) {
+            if let Err(e) = watch(&file, &c, &|| crate::ui::tell(win, what)) {
                 crate::log::note(format!("A clip cannot be shown: {e}"));
-                tell(&|s| (s.broken, s.works) = (true, false));
+                {
+                    let mut s = c.state();
+                    (s.broken, s.works, s.over) = (true, false, true);
+                }
+                crate::ui::tell(win, what);
             }
+            // The decoder had many large buffers. The next clip gets new ones.
+            drop(c);
+            crate::os::trim_memory();
         });
-        Player { frame: None, shared, pos: Default::default() }
+        Player { frame: None, core, path: path.into(), news: Cell::new(false), drawn: Cell::new(Instant::now()) }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.shared.0.lock().unwrap()
-    }
+    /// The file can go away at any time: the threads have it open, and Linux keeps it for them.
     pub fn close(self) {}
     pub unsafe fn ready(&self) -> bool {
-        self.state().len.is_some()
+        self.core.state().len.is_some()
     }
     pub unsafe fn broken(&self) -> bool {
-        self.state().broken
+        self.core.state().broken
     }
     pub unsafe fn len(&self) -> f64 {
-        self.state().len.unwrap_or(0.0)
+        self.core.state().len.unwrap_or(0.0)
+    }
+    /// The size of the video: `frame` can be a small one.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        Some(self.core.state().size).filter(|s| s.0 > 0)
     }
     pub unsafe fn pos(&self) -> f64 {
-        self.pos.get()
+        self.core.state().pos()
     }
+
     pub unsafe fn seek(&self, t: f64) {
-        self.pos.set(t.max(0.0));
-        self.state().want = Some(t.max(0.0));
-        self.shared.1.notify_all();
+        let mut s = self.core.state();
+        s.at = t.max(0.0).min(s.end_of());
+        s.want = Some(s.at);
+        s.from = Some(s.at);
+        s.since = now();
+        (s.over, s.quiet) = (false, false);
+        s.clock.stop();
+        s.blocks.clear();
+        s.drop_shots();
+        drop(s);
+        self.core.wake();
     }
+
+    /// A jump is not complete.
     pub fn seeking(&self) -> bool {
-        let s = self.state();
+        let s = self.core.state();
         s.want.is_some() || s.works
     }
+
     /// A new picture can come without a click.
     pub unsafe fn moving(&self) -> bool {
-        self.seeking() || self.state().got.is_some()
+        self.news.get() || self.playing() || self.seeking() || self.core.state().shots.front().is_some_and(|s| s.now)
     }
+
     pub unsafe fn playing(&self) -> bool {
-        false
+        let s = self.core.state();
+        s.play && s.pos() < s.end_of()
     }
-    /// Take the new picture. False: there is none.
+
+    pub unsafe fn play(&self, on: bool) {
+        let mut s = self.core.state();
+        if !on {
+            s.stop();
+        } else if !s.play {
+            (s.play, s.since, s.quiet) = (true, now(), false);
+            s.from = Some(s.at);
+            s.clock.stop();
+            s.blocks.clear();
+            if !std::mem::replace(&mut s.listens, true) {
+                s.sound = Sound::Open;
+                let (c, path) = (self.core.clone(), self.path.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = listen(&path, &c) {
+                        crate::log::note(format!("The clip plays without sound: {e}"));
+                    }
+                    let mut s = c.state();
+                    // The next start tries it again.
+                    (s.sound, s.listens) = (Sound::None, false);
+                });
+            }
+        }
+        drop(s);
+        self.core.wake();
+    }
+
+    pub unsafe fn volume(&self, percent: u32) {
+        self.core.state().volume = percent.min(100) as f32 / 100.0;
+    }
+    /// Louder or quieter than the file. 1.0 = no change.
+    pub fn gain(&self, g: f32) {
+        self.core.state().gain = g;
+    }
+    /// Game, voice and microphone. 1.0 = no change.
+    pub fn levels(&self, v: [f32; 3]) {
+        self.core.state().parts = v;
+    }
+    /// Get the separate sounds of the clip ready, so that `levels` works.
+    pub unsafe fn load_parts(&self) {
+        self.core.state().with_parts = true;
+    }
+
+    /// The picture whose time is now. `lead`: so many seconds later it is on the screen.
+    fn next(&self, lead: f64) -> Option<Shot> {
+        let mut s = self.core.state();
+        let t = now();
+        if !s.shots.front()?.now {
+            if !s.play {
+                return None;
+            }
+            // Without sound the PC has the time. Also when PipeWire does not start: a clip must never stand still.
+            let alone = s.sound == Sound::None || t - s.since > 1_000_000_000;
+            if !s.clock.runs() && alone && s.ready() {
+                let at = s.at;
+                s.clock.tell(t, at);
+            }
+            let place = s.clock.at(t)? + lead;
+            // The PC was too slow, or the window was hidden.
+            while s.shots.len() > 1 && s.shots[1].time <= place - ROOM {
+                let old = s.shots.pop_front().unwrap();
+                s.free.extend(old.place);
+            }
+            if s.shots.front()?.time > place + ROOM {
+                return None;
+            }
+        }
+        let shot = s.shots.pop_front();
+        drop(s);
+        self.core.bell.notify_all();
+        shot
+    }
+
+    /// A new picture for the surface below the window: the reel and the place in it.
+    pub fn pick(&mut self, lead: f64) -> Option<(Arc<Reel>, usize)> {
+        let shot = self.next(lead)?;
+        let n = shot.place?;
+        self.frame = Some(shot.img);
+        self.news.set(true);
+        let mut s = self.core.state();
+        s.held.push(n);
+        if let Some(old) = s.shown.replace(n).filter(|o| !s.held.contains(o)) {
+            s.free.push(old);
+        }
+        Some((s.reel.clone()?, n))
+    }
+
+    /// The picture that `pick` gave last, one more time.
+    pub fn again(&self) -> Option<(Arc<Reel>, usize)> {
+        let mut s = self.core.state();
+        let n = s.shown?;
+        if !s.held.contains(&n) {
+            s.held.push(n);
+        }
+        Some((s.reel.clone()?, n))
+    }
+
+    /// The time until `pick` has something. None: a thread will say it.
+    pub fn rest(&self, lead: f64) -> Option<Duration> {
+        let s = self.core.state();
+        let next = s.shots.front().filter(|_| s.play)?;
+        Some(Duration::from_secs_f64((next.time - ROOM - s.clock.at(now())? - lead).clamp(0.001, 1.0)))
+    }
+
+    /// For the messages of the compositor.
+    pub fn core(&self) -> Arc<Core> {
+        self.core.clone()
+    }
+
+    /// Get the complete picture that is on the surface below.
+    pub fn still(&mut self) -> bool {
+        let s = self.core.state();
+        // Safe: `watch` does not touch the shown place, and it cannot become free while this has the lock.
+        let Some(i) = s.shown.zip(s.reel.as_ref()).map(|(n, r)| unsafe { r.copy(n, 1) }) else { return false };
+        drop(s);
+        self.frame = Some(i);
+        true
+    }
+
+    /// Is there a new picture for the window to draw?
     pub unsafe fn update(&mut self) -> bool {
-        let new = self.state().got.take();
+        if BELOW.load(Ordering::Relaxed) {
+            // The video itself is on the screen already. The window follows with the time and the glass, 30 times per second.
+            let is = self.news.get() && (!self.playing() || self.drawn.get().elapsed().as_millis() >= 30);
+            if is {
+                self.news.set(false);
+                self.drawn.set(Instant::now());
+            }
+            return is;
+        }
+        let new = self.next(0.0);
         let is = new.is_some();
-        self.frame = new.or(self.frame.take());
+        self.frame = new.map(|s| s.img).or(self.frame.take());
         is
     }
-    // For the sound and the playback.
-    pub unsafe fn play(&self, _: bool) {}
-    pub unsafe fn volume(&self, _: u32) {}
-    pub fn gain(&self, _: f32) {}
-    pub fn levels(&self, _: [f32; 3]) {}
-    pub unsafe fn load_parts(&self) {}
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // The thread ends by itself after the picture that it makes now.
-        self.state().end = true;
-        self.shared.1.notify_all();
+        // The threads end by themselves after the work that they do now.
+        self.core.state().end = true;
+        self.core.wake();
     }
 }
 
-fn watch(path: &Path, s: &Shared, tell: &dyn Fn(&dyn Fn(&mut State))) -> Result<()> {
-    let mut eyes = Eyes::open(path)?;
+/// The thread that decodes the pictures. `tell`: the window has something to do.
+fn watch(path: &Path, core: &Core, tell: &dyn Fn()) -> Result<()> {
+    let mut eyes = Eyes::open(path, true)?;
     let len = eyes.clip.len();
+    let below = BELOW.load(Ordering::Relaxed);
+    let mut skipped = 0;
     loop {
-        let t = {
-            let mut g = s.1.wait_while(s.0.lock().unwrap(), |s| s.want.is_none() && !s.end).unwrap();
-            if g.end {
+        let (jump, place) = {
+            let idle = |s: &mut State| !s.end && s.want.is_none() && !(s.play && !s.over && s.room());
+            let mut s = core.bell.wait_while(core.state(), idle).unwrap();
+            if s.end {
                 return Ok(());
             }
-            g.works = true;
-            g.want.take().unwrap()
+            let jump = s.want.take();
+            s.works |= jump.is_some();
+            // The window was hidden for a while, and only the sound went on: go there at once.
+            let place = s.clock.at(now());
+            (jump.or(place.filter(|p| *p > s.last + 1.0 && *p < len).map(|p| p + 0.2)), place)
         };
-        let i = eyes.clip.at(t);
-        // While the user drags, a newer place makes this one useless.
-        let stay = || {
-            let g = s.0.lock().unwrap();
-            !g.end && g.want.is_none()
+        let is_jump = core.state().works;
+        let got = match jump {
+            Some(t) => {
+                let i = eyes.clip.at(t);
+                // While the user drags, a newer place makes this one useless.
+                let stay = || {
+                    let s = core.state();
+                    !s.end && s.want.is_none()
+                };
+                match eyes.decode(i, &stay) {
+                    Ok(true) => Ok(Some(i)),
+                    Ok(false) => continue,
+                    Err(e) => Err(e),
+                }
+            }
+            None => eyes.more(false),
         };
-        let img = if eyes.decode(i, &stay)? { Some(eyes.image(u32::MAX)?) } else { None };
-        let img = std::cell::Cell::new(img);
-        tell(&|s| {
+        let i = match got {
+            Ok(Some(i)) => i,
+            r => {
+                let mut s = core.state();
+                // A clip without its first picture is no clip. A damaged part later only ends it.
+                if let (Err(e), true) = (&r, s.len.is_none()) {
+                    return Err(Error::new(e.kind(), e.to_string()));
+                }
+                (s.over, s.works) = (true, false);
+                drop(s);
+                tell();
+                continue;
+            }
+        };
+        let time = eyes.clip.time(i);
+        // Much too late: the change of the colours would be work for nothing. But some pictures must always come.
+        if !is_jump && place.is_some_and(|p| time < p - 0.05) && skipped < 4 {
+            skipped += 1;
+            core.state().last = time;
+            continue;
+        }
+        skipped = 0;
+        let (w, h) = (eyes.frame.width.max(0) as usize, eyes.frame.height.max(0) as usize);
+        let (n, img) = if below {
+            let mut s = core.state();
+            if s.reel.is_none() {
+                // One for the screen, one that the compositor still reads, and one that is in work.
+                let r = Reel::new(w, h, AHEAD + 3)?;
+                (s.free, s.reel) = ((0..r.count).collect(), Some(Arc::new(r)));
+            }
+            let mut s = core.bell.wait_while(s, |s| !s.end && s.free.is_empty() && s.want.is_none()).unwrap();
+            let Some(n) = s.free.pop() else { continue };
+            let r = s.reel.clone().unwrap();
+            drop(s);
+            // Safe: this place is in no list now, so only this thread has it.
+            if unsafe { !r.put(n, &eyes.frame) } {
+                let mut s = core.state();
+                s.free.push(n);
+                if s.len.is_none() {
+                    return Err(Error::new(ErrorKind::Unsupported, "this form of the colours"));
+                }
+                (s.works, s.last) = (false, time);
+                continue;
+            }
+            (Some(n), unsafe { r.copy(n, 8) })
+        } else {
+            (None, eyes.image(u32::MAX)?)
+        };
+        let mut s = core.state();
+        (s.len, s.size) = (Some(len), (w as u32, h as u32));
+        if is_jump {
+            s.drop_shots();
             s.works = false;
-            s.len = Some(len);
-            s.got = img.take().or(s.got.take());
-        });
+        } else if s.want.is_some() {
+            // The user jumped away in the meantime.
+            s.free.extend(n);
+            continue;
+        }
+        s.last = time;
+        let first = s.shots.is_empty();
+        s.shots.push_back(Shot { time, now: is_jump, place: n, img });
+        drop(s);
+        if is_jump {
+            tell();
+        } else if first {
+            crate::ui::nudge();
+        }
+    }
+}
+
+/// The thread that decodes the sound. It starts the one for PipeWire.
+fn listen(path: &Path, core: &Arc<Core>) -> Result<()> {
+    let mut ears = Ears::open(path, &|| !core.state().end)?;
+    if ears.0.is_empty() {
+        core.state().sound = Sound::None;
+        // It has nothing to do until the player ends. Without this each start would look at the file again.
+        drop(core.bell.wait_while(core.state(), |s| !s.end).unwrap());
+        return Ok(());
+    }
+    if core.waker.get().is_none() {
+        let _ = core.waker.set(Waker::new()?);
+    }
+    core.state().sound = Sound::On;
+    let failed = Arc::new(AtomicBool::new(false));
+    let (c, f, name) = (core.clone(), failed.clone(), path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    std::thread::spawn(move || {
+        if let Err(e) = crate::speaker::run(std::rc::Rc::new(Mouth(c.clone())), &name, c.waker.get().unwrap()) {
+            crate::log::note(format!("The clip plays without sound: {e}"));
+            f.store(true, Ordering::Relaxed);
+            c.bell.notify_all();
+        }
+    });
+    let mut parts: Option<[Option<Ear>; 3]> = None;
+    let mut pos = 0;
+    loop {
+        let (jump, with_parts) = {
+            let idle = |s: &mut State| !s.end && !failed.load(Ordering::Relaxed) && s.from.is_none() && !(s.play && !s.quiet && s.blocks.len() < BLOCKS);
+            let mut s = core.bell.wait_while(core.state(), idle).unwrap();
+            if s.end || failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            (s.from.take(), s.with_parts)
+        };
+        if with_parts && parts.is_none() {
+            let mut p = Ears::parts(path);
+            p.iter_mut().flatten().for_each(|e| e.go(pos as f64 / RATE as f64));
+            parts = Some(p);
+        }
+        if let Some(t) = jump {
+            ears.go(t);
+            parts.iter_mut().flatten().flatten().for_each(|e| e.go(t));
+            pos = (t * RATE as f64).round() as i64;
+        }
+        let mut lanes = vec![vec![[0.0; 2]; BLOCK]];
+        let any = ears.read(&mut lanes[0]);
+        for p in parts.iter_mut().flatten() {
+            let mut v = vec![[0.0; 2]; BLOCK];
+            if let Some(e) = p {
+                e.read(&mut v);
+            }
+            lanes.push(v);
+        }
+        let mut s = core.state();
+        // The user jumped away in the meantime.
+        if s.from.is_none() {
+            if any {
+                s.blocks.push_back(Block { at: pos, used: 0, lanes });
+            } else {
+                s.quiet = true;
+            }
+            pos += BLOCK as i64;
+        }
+    }
+}
+
+/// Gives the sound to PipeWire.
+struct Mouth(Arc<Core>);
+
+impl Tape for Mouth {
+    fn plays(&self) -> Option<bool> {
+        let s = self.0.state();
+        (!s.end).then_some(s.play)
+    }
+
+    fn fill(&self, out: &mut [Point], heard: i64) {
+        out.fill([0.0; 2]);
+        let mut s = self.0.state();
+        if !s.play || !s.clock.runs() && !s.ready() {
+            return;
+        }
+        let new = !s.clock.runs();
+        let (volume, gain, parts) = (s.volume, s.gain, s.parts);
+        let mut soft = s.soft;
+        let mut done = 0;
+        while done < out.len() {
+            let Some(b) = s.blocks.front_mut() else { break };
+            let from = b.used;
+            let n = (BLOCK - from).min(out.len() - done);
+            // The levels of the separate sounds. Without a change the complete sound of the clip is right, and exactly the same.
+            let own = b.lanes.len() == 4 && parts != [1.0; 3];
+            for (k, o) in out[done..done + n].iter_mut().enumerate() {
+                soft += (volume - soft) * 0.002;
+                for c in 0..2 {
+                    let v = if own { (0..3).map(|i| b.lanes[i + 1][from + k][c] * parts[i]).sum() } else { b.lanes[0][from + k][c] };
+                    o[c] = if gain == 1.0 { v } else { crate::cut::louder(v, gain) } * soft;
+                }
+            }
+            b.used += n;
+            let place = (b.at + from as i64) as f64 / RATE as f64;
+            if b.used == BLOCK {
+                s.blocks.pop_front();
+            }
+            if done == 0 {
+                s.clock.tell(heard, place);
+            }
+            done += n;
+        }
+        s.soft = soft;
+        if new && done == 0 && s.quiet {
+            // Behind the end of the sound there are only pictures.
+            let at = s.at;
+            s.clock.tell(heard, at);
+        }
+        // Nobody looks: the window is hidden, and the clip is over.
+        if s.quiet && s.clock.at(heard).is_some_and(|t| t > s.end_of() + 0.3) {
+            s.at = s.end_of();
+            s.play = false;
+            s.clock.stop();
+        }
+        drop(s);
+        self.0.bell.notify_all();
+        if new {
+            crate::ui::nudge();
+        }
     }
 }
 
@@ -416,22 +723,74 @@ mod tests {
         }
     }
 
-    /// The numbers of BT.709: grey, white and red, large and small.
+    /// Without a window and without PipeWire: the pictures come in their order and at their time, and then it is over.
     #[test]
-    fn colours() {
-        for (y, u, v, want) in [(16, 128, 128, [0, 0, 0]), (235, 128, 128, [255, 255, 255]), (126, 128, 128, [128, 128, 128]), (63, 102, 240, [0, 0, 255])] {
-            let mut f = av::Frame::new().unwrap();
-            (f.width, f.height, f.format) = (64, 36, ff::AVPixelFormat::AV_PIX_FMT_YUV420P as i32);
-            f.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
-            f.allocate().unwrap();
-            for (p, c, h) in [(0, y, 36), (1, u, 18), (2, v, 18)] {
-                unsafe { std::ptr::write_bytes(f.data[p], c, h * f.linesize[p] as usize) };
+    fn it_plays() {
+        unsafe {
+            let path = super::trim::tests::clip("play", 2);
+            let mut p = Player::open(&path, 0, 0);
+            let wait = |p: &mut Player| {
+                let t = Instant::now();
+                while !p.update() {
+                    assert!(t.elapsed().as_secs() < 10 && !p.broken(), "no picture");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let i = p.frame.as_ref().unwrap();
+                super::trim::tests::number(|x| i.px[(90 * i.w as usize + x) * 4])
+            };
+            assert_eq!((wait(&mut p), p.pos(), p.playing()), (0, 0.0, false));
+            // Several jumps at once: the last one counts.
+            [0.2, 1.9, 1.0].into_iter().for_each(|t| p.seek(t));
+            assert_eq!(p.pos(), 1.0);
+            let mut n = wait(&mut p);
+            while p.seeking() {
+                n = wait(&mut p);
             }
-            for w in [64, 1000, 20] {
-                let i = bgra(&f, w).unwrap();
-                assert_eq!((i.w, i.h), if w == 20 { (20, 11) } else { (64, 36) });
-                assert!(i.px.chunks_exact(4).all(|p| p[..3].iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 1) && p[3] == 255), "{y} {u} {v}: {:?}", &i.px[..4]);
+            assert_eq!((n, p.pos()), (30, 1.0));
+            p.play(true);
+            assert!(p.playing());
+            let mut v = vec![];
+            while p.playing() {
+                if p.update() {
+                    let i = p.frame.as_ref().unwrap();
+                    v.push((super::trim::tests::number(|x| i.px[(90 * i.w as usize + x) * 4]), p.pos()));
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
+            assert!(v.len() > 24 && v.windows(2).all(|w| w[0].0 < w[1].0), "{v:?}");
+            // Each one at its own time. The PC of a test can be busy, so a few may be late.
+            let good = v.iter().filter(|(n, t)| (*n as f64 / 30.0 - t).abs() < 0.04).count();
+            assert!(good * 10 >= v.len() * 8, "{good} of {v:?}");
+            assert!((p.pos() - 2.0).abs() < 0.001);
+            // Stop in the middle, and go on from there.
+            p.seek(0.5);
+            p.play(false);
+            p.play(true);
+            let t = Instant::now();
+            while p.pos() < 0.8 {
+                assert!(t.elapsed().as_secs() < 5);
+                p.update();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            p.play(false);
+            let at = p.pos();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(p.pos() == at && at < 0.95, "{at}");
+            drop(p);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
+    }
+
+    /// The clock follows small differences slowly, and large ones at once.
+    #[test]
+    fn clock() {
+        let mut c = Clock::default();
+        assert!(c.at(5).is_none());
+        c.tell(1_000_000_000, 3.0);
+        assert!((c.at(1_500_000_000).unwrap() - 3.5).abs() < 1e-9);
+        c.tell(2_000_000_000, 4.02);
+        assert!((c.at(2_000_000_000).unwrap() - 4.001).abs() < 1e-9);
+        c.tell(3_000_000_000, 5.5);
+        assert!((c.at(3_000_000_000).unwrap() - 5.5).abs() < 1e-9);
     }
 }

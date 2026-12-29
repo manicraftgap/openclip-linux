@@ -33,7 +33,7 @@ use shell::*;
 #[cfg(windows)]
 pub use shell::{animations, next_frame, open_window, run};
 #[cfg(target_os = "linux")]
-pub use shell::{carry, open_with_desktop, run, tell, url, Win};
+pub use shell::{carry, nudge, open_with_desktop, run, tell, url, Win};
 const RATES: [(u32, &str); 3] = [(30, "30"), (60, "60"), (120, "120")];
 /// Orders of the library.
 const SORTS: [(u32, &str); 5] = [(0, "Newest"), (1, "Oldest"), (2, "Longest"), (3, "Largest"), (4, "Name")];
@@ -868,8 +868,8 @@ fn wave_place(t: R, gain: f32, level: f32) -> f32 {
 }
 
 /// The largest place in `area` for a picture with this shape.
-fn fit(area: R, img: Option<&Img>) -> R {
-    let ar = img.map_or(16.0 / 9.0, |i| i.w as f32 / i.h.max(1) as f32);
+fn fit(area: R, size: Option<(u32, u32)>) -> R {
+    let ar = size.map_or(16.0 / 9.0, |i| i.0 as f32 / i.1.max(1) as f32);
     let (w, h) = if area.w / area.h > ar { (area.h * ar, area.h) } else { (area.w, area.w / ar) };
     // Less than two pixels at the edges: the clip covers them.
     if area.w - w < 2.0 && area.h - h < 2.0 {
@@ -1169,7 +1169,8 @@ impl Ui {
         self.draw_confirm(c, all);
         // The picture on its way back from full screen.
         if let Some((b, rad)) = self.on_top {
-            if let Some(i) = self.player.as_ref().and_then(|p| p.frame.as_ref()).or(self.last_pic.as_ref()) {
+            let below = self.player.as_ref().map_or(false, |p| p.frame.is_some() && hole(p, c, b, rad));
+            if let (Some(i), false) = (self.player.as_ref().and_then(|p| p.frame.as_ref()).or(self.last_pic.as_ref()), below) {
                 c.image("video", i, b, rad);
             }
         }
@@ -2463,8 +2464,10 @@ impl Ui {
                 self.mo.busy = true;
             }
         }
-        let old = fit(area, self.last_pic.as_ref().or(now));
-        let v = fit(area, now.or(self.last_pic.as_ref()));
+        let new = now.and(self.player.as_ref()).and_then(size_of);
+        let last = self.last_pic.as_ref().map(|i| (i.w, i.h));
+        let old = fit(area, last.or(new));
+        let v = fit(area, new.or(last));
         let k = if self.last_pic.is_none() { 1.0 } else { self.mo.on(("pic", self.open_nr), now.is_some(), 28.0) };
         // From the card or the other view, the picture glides to its place here.
         let (mut at, mut old) = (v, old);
@@ -2497,10 +2500,15 @@ impl Ui {
             c.shadow(at, rad, 12.0, 0.6);
             c.fill(at, rad, C(0, 1.0));
         }
+        // On Linux the video can lie below the window. Then the old picture goes away over it.
+        let below = match &self.player {
+            Some(p) if now.is_some() => hole(p, c, at, rad),
+            _ => false,
+        };
         if let (Some(i), true) = (&self.last_pic, k < 1.0) {
-            c.image("last", i, old, rad);
+            c.group(if below { 1.0 - k } else { 1.0 }, 0.0, 1.0, old, || c.image("last", i, old, rad));
         }
-        if let Some(i) = now {
+        if let (Some(i), false) = (now, below) {
             c.group(k, 0.0, 1.0, at, || c.image("video", i, at, rad));
         }
         if rad > 0.0 {
@@ -3602,6 +3610,7 @@ impl Ui {
 
     unsafe fn show(&mut self, v: View) {
         self.close_field(false);
+        self.hold_picture();
         let film = |p: Page| matches!(p, Page::Editor | Page::Viewer);
         // From clip to clip in one view: only the picture and the timeline change.
         let same = v.page == self.view.page && film(v.page);
@@ -4223,7 +4232,11 @@ impl Ui {
             return self.fail("Favorites cannot be read");
         }
         // The player holds the file open.
-        self.player.take().map(Player::close);
+        self.hold_picture();
+        if let Some(p) = self.player.take() {
+            self.last_pic = p.frame.clone();
+            p.close();
+        }
         if new.exists() {
             self.fail("Name is in use");
         } else if self.favs.contains(&old) && !self.set_favs(|f| _ = f.insert(new.clone())) {
@@ -4254,6 +4267,7 @@ impl Ui {
         // In the editor the next clip opens.
         let order = self.sorted(self.clips.clone());
         let at = order.iter().position(|c| Some(&c.path) == self.view.clip.as_ref());
+        self.hold_picture();
         let mut pics = self.pictures(&list);
         let was = if film { order.clone() } else { self.found() };
         let (view, pos) = (self.view.clone(), self.player.as_ref().map_or(0.0, |p| p.pos()));
@@ -4636,6 +4650,7 @@ impl Ui {
                     }
                     if over {
                         // The player holds the file open. Its picture stays.
+                        self.hold_picture();
                         if let Some(q) = self.player.take() {
                             self.last_pic = q.frame.clone().or(self.last_pic.take());
                             q.close();

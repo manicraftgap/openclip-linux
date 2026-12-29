@@ -284,6 +284,10 @@ pub struct Surface {
     clips: RefCell<Vec<(Px, Q, f32)>>,
     /// The last picture of the window, for a soft change to the next one.
     old: RefCell<Option<Arc<Image>>>,
+    /// The place of `Canvas::hole` in the last picture, and the part of it that is really there.
+    pub hole: Cell<Option<(Q, Px)>>,
+    /// The last picture with the video in the hole, for `keep`.
+    whole: RefCell<Option<Arc<Image>>>,
     images: RefCell<HashMap<String, Sized>>,
     grain: RefCell<HashMap<u32, Arc<Grain>>>,
     frost: RefCell<Option<Arc<Image>>>,
@@ -301,6 +305,8 @@ impl Surface {
             alpha: Cell::new(1.0),
             clips: Default::default(),
             old: Default::default(),
+            hole: Default::default(),
+            whole: Default::default(),
             images: Default::default(),
             grain: Default::default(),
             frost: Default::default(),
@@ -313,11 +319,13 @@ impl Surface {
     }
 
     pub unsafe fn begin(&self) {
+        self.hole.set(None);
         self.px.borrow_mut().begin();
     }
 
     pub unsafe fn end(&self) -> bool {
         self.clips.borrow_mut().clear();
+        self.whole.take();
         self.px.borrow_mut().end();
         true
     }
@@ -328,8 +336,32 @@ impl Surface {
 
     /// Keep the picture that is on the surface now.
     pub unsafe fn keep(&self) {
+        if let Some(w) = self.whole.take() {
+            return *self.old.borrow_mut() = Some(w);
+        }
         let p = self.px.borrow();
         *self.old.borrow_mut() = Some(Arc::new(Image { w: p.w, h: p.h, px: p.data.clone(), solid: true }));
+    }
+
+    /// The video on the surface below will go away, but the window shows its last picture a little longer. So the picture of
+    /// the window gets it in its hole.
+    pub fn fill_hole(&self, img: &Img) {
+        let Some((q, at)) = self.hole.get() else { return };
+        let p = self.px.borrow();
+        let mut px = p.data.clone();
+        let (iw, ih) = (img.w as usize, img.h as usize);
+        let k = ((q.r - q.l) / iw as f32, (q.b - q.t) / ih as f32);
+        let mut line = vec![0; (at[2] - at[0]) as usize * 4];
+        for y in at[1]..at[3] {
+            sample(&img.px, (iw, ih), k, (q.l, q.t), y, at[0], &mut line);
+            let from = (y as usize * p.w + at[0] as usize) * 4;
+            for (to, v) in px[from..from + line.len()].chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+                let rest = 255 - to[3] as u32;
+                (0..3).for_each(|c| to[c] = (to[c] as u32 + (v[c] as u32 * rest + 127) / 255).min(255) as u8);
+                to[3] = 255;
+            }
+        }
+        *self.whole.borrow_mut() = Some(Arc::new(Image { w: p.w, h: p.h, px, solid: true }));
     }
 
     pub fn drop_old(&self) {
@@ -420,6 +452,15 @@ impl Canvas<'_> {
         // A part of the old picture can be outside of the window now.
         let q = Q { l: q.l.max(d), r: q.r.min(d + o.w as f32), ..q };
         self.s.shape(q, 0.0, None, Ink::Image(o.clone(), d as i32, 0, a));
+    }
+
+    /// Take away everything here, so that the video on the surface below the window is visible.
+    pub fn hole(&self, b: R, rad: f32) {
+        let q = self.s.dev(b);
+        let rad = q.round(rad * self.s.k());
+        let at = and(q.px(), self.s.room());
+        self.s.hole.set(Some((q, at)));
+        self.s.add(at, What::Hole(q, rad));
     }
 
     pub unsafe fn clear(&self, c: C) {

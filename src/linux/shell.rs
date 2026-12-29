@@ -7,6 +7,9 @@
 //!
 //! Orders to the window from ui.rs wait in `SYS` until its function is at its end: then the loop has the window free.
 
+#[path = "film.rs"]
+mod film;
+
 use super::*;
 use crate::field::{Field as Letters, To};
 use crate::os::Waker;
@@ -41,6 +44,19 @@ use std::time::Duration;
 /// For a library without clips. The key is in the settings of the desktop.
 pub(super) fn how_to_save(_: &Settings) -> String {
     "Press Save clip, or the key that your desktop has for it".into()
+}
+
+/// Make a hole for the video, when it lies on the surface below the window (see film.rs). False: draw it.
+pub(super) unsafe fn hole(p: &Player, c: &Canvas, b: R, rad: f32) -> bool {
+    let is = media::BELOW.load(Ordering::Relaxed) && p.size().is_some();
+    if is {
+        c.hole(b, rad);
+    }
+    is
+}
+
+pub(super) fn size_of(p: &Player) -> Option<(u32, u32)> {
+    p.size()
 }
 
 /// Where deleted clips go.
@@ -166,6 +182,13 @@ pub fn tell(w: Win, what: u32) {
     }
 }
 
+/// The loop looks again what it has to do. The player calls it when the next picture or its time is known.
+pub fn nudge() {
+    if let Some(w) = WAKER.get() {
+        w.wake();
+    }
+}
+
 pub(super) fn tell_window(id: isize) {
     tell(id as Win, WM_WORKER);
 }
@@ -204,8 +227,6 @@ pub(super) fn set_autostart(_: bool) {}
 /// What the window for Linux does not have yet.
 pub(super) fn not_yet(a: &Act) -> Option<&'static str> {
     match a {
-        Act::Play => Some("Playback comes with the next version of this window"),
-        Act::SaveCut(_) => Some("Saving a cut comes with a later version of this window"),
         Act::Discord(_) => Some("Copies for Discord come with a later version of this window"),
         _ => None,
     }
@@ -446,6 +467,17 @@ impl Ui {
         }
     }
 
+    /// The video lies on its own surface, and the player will go away now. Its last picture stays for the window.
+    pub(super) unsafe fn hold_picture(&mut self) {
+        let Some(p) = &mut self.player else { return };
+        if p.still() {
+            if let (Some(s), Some(i)) = (&self.surf, &p.frame) {
+                s.fill_hole(i);
+                s.forget("video");
+            }
+        }
+    }
+
     /// The clip over the whole screen, and back. The compositor changes the size, and the next picture has it.
     pub(super) unsafe fn full_screen(&mut self) {
         let on = self.full.is_none();
@@ -505,6 +537,10 @@ struct Shell {
     viewport: Option<WpViewport>,
     /// Each buffer and the parts of it that are old.
     buffers: Vec<(Buffer, Vec<Px>)>,
+    /// The video below the window.
+    film: Option<film::Film>,
+    /// The screen with the window.
+    output: Option<wl_output::WlOutput>,
 
     /// The size of the window in the units of the desktop, and pixels for one of them.
     size: (u32, u32),
@@ -868,6 +904,7 @@ fn open() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
+    let film = film::Film::new(&globals, &qh, &compositor, window.wl_surface(), viewporter.as_ref());
     unsafe {
         start_media();
         UI = Box::into_raw(Box::new(Ui::new(1, Settings::load())?));
@@ -884,6 +921,8 @@ fn open() -> Result<(), Box<dyn std::error::Error>> {
         viewporter,
         viewport,
         buffers: vec![],
+        film,
+        output: None,
         size: (WIN.0 as u32, WIN.1 as u32),
         dense: 1.0,
         ready: false,
@@ -925,6 +964,9 @@ unsafe fn run_loop(conn: &Connection, queue: &mut EventQueue<Shell>, qh: &QueueH
     loop {
         queue.dispatch_pending(sh)?;
         sh.work();
+        if sh.film(qh) && !ui().playing() {
+            ui().player_event();
+        }
         sh.orders(qh);
         if sh.end {
             return Ok(());
@@ -932,9 +974,11 @@ unsafe fn run_loop(conn: &Connection, queue: &mut EventQueue<Shell>, qh: &QueueH
         if sh.ready && !sh.waits {
             if SYS.with(|s| s.dirty.replace(false)) {
                 ui().paint();
+                sh.film_place(qh);
             }
             if SYS.with(|s| s.new.take()) {
                 sh.show(qh);
+                sh.film_end();
             }
         }
         // A picture can ask for more: then there is no time to sleep.
@@ -942,7 +986,7 @@ unsafe fn run_loop(conn: &Connection, queue: &mut EventQueue<Shell>, qh: &QueueH
         let _ = conn.flush();
         let Some(guard) = queue.prepare_read() else { continue };
         let mut f = [guard.connection_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-        let ms = if more { 0 } else { sh.rest().map_or(-1, |t| t.as_micros().div_ceil(1000).min(60_000) as i32) };
+        let ms = if more { 0 } else { sh.rest().into_iter().chain(sh.film_rest()).min().map_or(-1, |t| t.as_micros().div_ceil(1000).min(60_000) as i32) };
         libc::poll(f.as_mut_ptr(), 2, ms);
         if f[1].revents != 0 {
             let mut n = 0u64;
@@ -965,6 +1009,9 @@ impl CompositorHandler for Shell {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: wl_output::Transform) {}
     /// The compositor wants the next picture.
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, s: &WlSurface, _: u32) {
+        if let Some(f) = self.film.as_mut().filter(|f| f.surface == *s) {
+            f.asked();
+        }
         if s == self.window.wl_surface() {
             self.waits = false;
             let ui = unsafe { ui() };
@@ -973,7 +1020,11 @@ impl CompositorHandler for Shell {
             }
         }
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, s: &WlSurface, o: &wl_output::WlOutput) {
+        if s == self.window.wl_surface() {
+            self.output = Some(o.clone());
+        }
+    }
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlSurface, _: &wl_output::WlOutput) {}
 }
 

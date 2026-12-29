@@ -126,6 +126,8 @@ pub enum What {
     /// With round corners. The second box is a hole.
     Box(Q, f32, Option<(Q, f32)>, Ink),
     Masks(C, Vec<(Arc<Mask>, i32, i32)>),
+    /// Nothing at all: what lies below the window is visible there.
+    Hole(Q, f32),
     /// From here on the round corners of this box stay free, until `Unclip`.
     Clip(Q, f32),
     Unclip(Q, f32),
@@ -157,7 +159,7 @@ fn id(at: Px, w: &What) -> u64 {
                 q(h, *rad);
             }
         }
-        What::Clip(b, rad) | What::Unclip(b, rad) => drop(q(b, *rad)),
+        What::Clip(b, rad) | What::Unclip(b, rad) | What::Hole(b, rad) => drop(q(b, *rad)),
         _ => {}
     }
     match w {
@@ -175,6 +177,7 @@ fn id(at: Px, w: &What) -> u64 {
         }
         What::Clip(..) => add(1),
         What::Unclip(..) => add(2),
+        What::Hole(..) => add(3),
     }
     n ^ n >> 29
 }
@@ -282,11 +285,11 @@ pub fn joined(v: &[Px], all: Px) -> Vec<Px> {
 
 /// The place where this thing hides everything below it.
 fn solid(o: &Op) -> Option<Px> {
-    let What::Box(q, rad, None, ink) = &o.what else { return None };
-    let full = match ink {
-        Ink::Colour(a, b, ..) => a.1.min(b.1) >= 1.0,
-        Ink::Image(i, _, _, a) => i.solid && *a >= 1.0,
-        _ => false,
+    let (q, rad, full) = match &o.what {
+        What::Box(q, rad, None, Ink::Colour(a, b, ..)) => (q, rad, a.1.min(b.1) >= 1.0),
+        What::Box(q, rad, None, Ink::Image(i, _, _, a)) => (q, rad, i.solid && *a >= 1.0),
+        What::Hole(q, rad) => (q, rad, true),
+        _ => return None,
     };
     let b = [q.l.ceil() as i32, (q.t + rad).ceil() as i32, q.r.floor() as i32, (q.b - rad).floor() as i32];
     let b = and(b, o.at);
@@ -377,6 +380,7 @@ impl Strip<'_> {
                     }
                 }
                 What::Box(q, rad, hole, ink) => self.fill(at, no, q, *rad, hole, ink),
+                What::Hole(q, rad) => self.hole(at, q, *rad),
                 What::Masks(c, v) => {
                     for (m, x, y) in v {
                         let p = and(at, [*x, *y, x + m.w as i32, y + m.h as i32]);
@@ -438,6 +442,22 @@ impl Strip<'_> {
                         sample(&i.px, (i.w, i.h), *k, *from, y, l, &mut src);
                         image(to, &src, i.solid, *a * same.unwrap_or(1.0), mask);
                     }
+                }
+            }
+        }
+    }
+
+    /// Take the picture away inside of this box. At the round corners a part of it stays.
+    fn hole(&mut self, at: Px, q: &Q, rad: f32) {
+        for y in at[1]..at[3] {
+            let [a, p, s, z] = q.row(rad, y);
+            let whole = q.part(0.0, p.min(z - 1), y) >= 1.0;
+            for (x, v) in (at[0]..at[2]).zip(self.line(y, at[0], at[2]).chunks_exact_mut(4)) {
+                if whole && x >= p && x < s {
+                    v.fill(0);
+                } else if x >= a && x < z {
+                    let k = 256 - (q.part(rad, x, y) * 256.0 + 0.5) as u32;
+                    v.iter_mut().for_each(|v| *v = (*v as u32 * k >> 8) as u8);
                 }
             }
         }
@@ -637,7 +657,8 @@ mod tests {
                 3 => Ink::Soft(thin.clone(), (0.8, 1.3), (q.l, q.t), 0.9),
                 _ => Ink::Colour(c(n(999)), c(n(999)), q.t, q.b),
             };
-            match n(5) {
+            match n(6) {
+                5 => (and(q.px(), room), What::Hole(q, rad)),
                 0 => (and([x0, y0, x0 + 13, y0 + 9], room), What::Masks(c(n(999)), vec![(mask.clone(), x0, y0)])),
                 1 => {
                     let h = q.grow(-1.5);
@@ -654,6 +675,7 @@ mod tests {
         let same = |w: &What| match w {
             What::Clear(c) => What::Clear(*c),
             What::Masks(c, v) => What::Masks(*c, v.clone()),
+            What::Hole(q, r) => What::Hole(*q, *r),
             What::Clip(q, r) => What::Clip(*q, *r),
             What::Unclip(q, r) => What::Unclip(*q, *r),
             What::Box(q, r, h, i) => What::Box(*q, *r, *h, match i {

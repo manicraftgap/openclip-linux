@@ -62,6 +62,9 @@ struct Track {
     own: Vec<u8>,
     /// The parameter sets for keyframes after a part with other ones.
     sets: Vec<u8>,
+    /// See `foreign`: the name that mkv has for this sound, and the header for its decoder.
+    #[cfg(target_os = "linux")]
+    other: (Vec<u8>, Vec<u8>),
 }
 
 fn be32(d: &[u8], i: usize) -> io::Result<u32> {
@@ -212,9 +215,11 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
         let mut dts = show.clone();
         dts.sort();
         let n = dts.len();
+        // The frames of other sound can have each length, so only their times in the file count.
+        let foreign = t.foreign();
         for i in 0..n {
             let s = &mut t.samples[i];
-            if t.video {
+            if t.video || foreign {
                 let len = if i + 1 < n { dts[i + 1] - dts[i] } else if n > 1 { dts[i] - dts[i - 1] } else { scale / 60 };
                 (s.dts, s.len, s.shift) = (dts[i], len as u32, (show[i] as i64 - dts[i] as i64) as i32);
             } else {
@@ -222,7 +227,7 @@ fn mkv(f: &File) -> io::Result<Vec<Track>> {
                 (s.dts, s.len, s.key) = (i as u64 * 1024, 1024, true);
             }
         }
-        if !t.video {
+        if !t.video && !foreign {
             t.zero = -(show[0] as i64);
         }
         out.push(t);
@@ -330,7 +335,7 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
             });
         }) }
     }
-    Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![] }))
+    Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: (get(0x86)?.to_vec(), private.to_vec()) }))
 }
 
 /// Read the index of a file: the `ftyp` box and all sound and picture tracks.
@@ -499,7 +504,7 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     // Only OpenClip has tracks with these names that are off.
     let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
     let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0));
-    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![] }))
+    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: Default::default() }))
 }
 
 impl Track {
@@ -725,59 +730,117 @@ impl Overlap {
     }
 }
 
-/// A clip that is open to look at it: its pictures as they are in the file. linux/player.rs decodes them.
+/// One track of a clip that is open to play it: its frames as they are in the file. linux/eyes.rs decodes the pictures, and
+/// linux/ears.rs the sound.
 #[cfg(target_os = "linux")]
 pub struct Reader {
     f: File,
-    video: Track,
+    track: Track,
 }
 
 #[cfg(target_os = "linux")]
 impl Reader {
+    /// The pictures.
     pub fn open(src: &Path) -> io::Result<Reader> {
         let mut f = File::open(src)?;
         let (_, tracks) = index(&mut f)?;
-        let video = tracks.into_iter().find(|t| t.video && !t.samples.is_empty()).ok_or(bad("no video"))?;
-        Ok(Reader { f, video })
+        let track = tracks.into_iter().find(|t| t.video && !t.samples.is_empty()).ok_or(bad("no video"))?;
+        Ok(Reader { f, track })
+    }
+
+    /// Each sound, and which one of `audio::PARTS` it is.
+    pub fn sounds(src: &Path) -> io::Result<Vec<(Reader, Option<usize>)>> {
+        let mut f = File::open(src)?;
+        let (_, tracks) = index(&mut f)?;
+        tracks.into_iter().filter(|t| !t.video && !t.samples.is_empty()).map(|t| Ok((Reader { f: File::open(src)?, track: t.clone() }, t.part))).collect()
     }
 
     /// The name of the format, for example "avc1", and the header for the decoder.
-    pub fn format(&self) -> ([u8; 4], Vec<u8>) {
-        let s = &self.video.stsd;
-        let name = s.get(20..24).map_or(*b"none", |n| n.try_into().unwrap());
-        let header = [b"avcC", b"hvcC", b"av1C"].iter().find_map(|h| {
-            let i = s.windows(4).position(|w| w == *h)?;
+    pub fn format(&self) -> (Vec<u8>, Vec<u8>) {
+        if self.track.foreign() {
+            return self.track.other.clone();
+        }
+        let s = &self.track.stsd;
+        let inside = |h: &[u8; 4]| {
+            let i = s.windows(4).position(|w| w == h)?;
             s.get(i + 4..i - 4 + be32(s, i - 4).ok()? as usize)
-        });
-        (name, header.unwrap_or(&[]).to_vec())
+        };
+        let header = match inside(b"esds") {
+            Some(e) => aac_header(e),
+            None => [b"avcC", b"hvcC", b"av1C"].into_iter().find_map(inside),
+        };
+        (s.get(20..24).unwrap_or(b"none").to_vec(), header.unwrap_or(&[]).to_vec())
     }
 
     /// Seconds.
     pub fn len(&self) -> f64 {
-        let v = &self.video;
+        let v = &self.track;
         v.samples.iter().rev().take(20).map(|s| v.time(s) + s.len as f64 / v.scale as f64).fold(0.0, f64::max)
+    }
+
+    pub fn count(&self) -> usize {
+        self.track.samples.len()
+    }
+
+    /// When frame `i` starts, in seconds.
+    pub fn time(&self, i: usize) -> f64 {
+        self.track.time(&self.track.samples[i])
+    }
+
+    /// No player shows the frames that `hide_outside` hides: they are only there for the decoder.
+    pub fn shown(&self, i: usize) -> bool {
+        self.track.samples.get(i).is_some_and(|s| s.len as f64 / self.track.scale as f64 >= 0.0005)
     }
 
     /// The frame that a player shows at second `t`.
     pub fn at(&self, t: f64) -> usize {
-        let v = &self.video;
         // The frames are in the order of the file, and that is not always the order in time.
-        let near = v.samples.iter().enumerate().filter(|(_, s)| v.time(s) <= t + 0.0005).max_by(|a, b| v.time(a.1).total_cmp(&v.time(b.1)));
-        near.or_else(|| v.samples.iter().enumerate().min_by(|a, b| v.time(a.1).total_cmp(&v.time(b.1)))).map_or(0, |x| x.0)
+        let all = || (0..self.count()).filter(|i| self.shown(*i));
+        let near = all().filter(|i| self.time(*i) <= t + 0.0005).max_by(|a, b| self.time(*a).total_cmp(&self.time(*b)));
+        near.or_else(|| all().min_by(|a, b| self.time(*a).total_cmp(&self.time(*b)))).unwrap_or(0)
     }
 
     /// The keyframe where a decoder must start for frame `i`.
     pub fn key(&self, i: usize) -> usize {
-        self.video.samples[..=i].iter().rposition(|s| s.key).unwrap_or(0)
+        self.track.samples[..=i].iter().rposition(|s| s.key).unwrap_or(0)
     }
 
     /// The data of frame `i`. None: there are no more.
     pub fn read(&mut self, i: usize) -> io::Result<Option<Vec<u8>>> {
-        let Some(s) = self.video.samples.get(i) else { return Ok(None) };
+        let Some(s) = self.track.samples.get(i) else { return Ok(None) };
         let mut v = vec![0; s.size as usize];
         self.f.seek(SeekFrom::Start(s.at))?;
         self.f.read_exact(&mut v)?;
         Ok(Some(v))
+    }
+}
+
+/// The header for the AAC decoder out of an `esds` box. Each part in it has a number and a length.
+#[cfg(target_os = "linux")]
+fn aac_header(e: &[u8]) -> Option<&[u8]> {
+    let mut i = 4;
+    loop {
+        let kind = *e.get(i)?;
+        i += 1;
+        let mut n = 0usize;
+        loop {
+            let b = *e.get(i)?;
+            i += 1;
+            n = n << 7 | (b & 127) as usize;
+            if b < 128 {
+                break;
+            }
+        }
+        i += match kind {
+            // Go into these two. The first one can have more fields.
+            3 => {
+                let f = *e.get(i + 2)?;
+                3 + if f & 0x80 != 0 { 2 } else { 0 } + if f & 0x40 != 0 { 1 + *e.get(i + 3)? as usize } else { 0 } + if f & 0x20 != 0 { 2 } else { 0 }
+            }
+            4 => 13,
+            5 => return e.get(i..i + n),
+            _ => n,
+        };
     }
 }
 
@@ -1504,7 +1567,7 @@ pub mod tests {
     fn b_frames_keep_their_time() {
         let show = [0, 3, 1, 2, 6, 4, 5];
         let samples = show.iter().enumerate().map(|(i, s)| Sample { at: 0, size: 1, dts: i as u64 * 1000, len: 1000, shift: (s + 2 - i as i32) * 1000, key: i == 0, sets: false }).collect();
-        let mut t = Track { video: true, part: None, scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: vec![], sets: vec![] };
+        let mut t = Track { video: true, part: None, scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: Default::default() };
         // From picture 2 to the end of picture 5. Two early pictures, one late picture, one tick each.
         t.hide_outside(2.0 / 60.0, 6.0 / 60.0);
         let at: Vec<i64> = t.samples.iter().map(|s| s.dts as i64 + s.shift as i64).collect();

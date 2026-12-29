@@ -7,9 +7,9 @@ The port for Wayland, PipeWire and `xdg-desktop-portal`. Made for NixOS with Hyp
   tracks, the command line for key bindings, the tray icon, popups, restart after faults, and rescue of a recording after a
   crash.
 * **`openclip-ui`**, the window: the library with search, sort, favorites, names, delete and undo, the settings, and the state
-  of the recorder with its orders. The viewer and the editor show pictures of the clip.
+  of the recorder with its orders. The viewer and the editor play the clips with their sound, and the editor saves cuts.
 
-Not yet: playback, saving a cut, copies for Discord (see "Phase 2" below), a track for the voice chat, the Discord status.
+Not yet: copies for Discord (see "Phase 2" below), a track for the voice chat, the Discord status.
 
 ## Start
 
@@ -30,13 +30,14 @@ cargo build --profile gui --features gui --bin openclip-ui      # target/gui/ope
 In the configuration of the system, with this repository as the input `openclip` of its flake:
 
 ```nix
-programs.hyprland.enable = true;                              # brings xdg-desktop-portal-hyprland
-services.pipewire = { enable = true; pulse.enable = true; };  # brings WirePlumber
-hardware.graphics.enable = true;                              # the drivers. Enough for a card of AMD
+imports = [ inputs.openclip.nixosModules.default ];
+programs.openclip.enable = true;   # both programs, Hyprland with its portal, PipeWire and the drivers. Enough for a card of AMD
 # hardware.graphics.extraPackages = [ pkgs.intel-media-driver ];  # for Intel
 # services.xserver.videoDrivers = [ "nvidia" ];                   # for NVIDIA, on Wayland too
-environment.systemPackages = [ inputs.openclip.packages.${pkgs.stdenv.hostPlatform.system}.default ];
 ```
+
+Then `nixos-rebuild switch --flake .#your-host`. After a change in this repository, `nix flake update openclip` comes first,
+because the lock file of the system names the old version.
 
 Hyprland 0.57 has its settings in Lua. In `hyprland.lua`:
 
@@ -199,7 +200,7 @@ clip of 15 s. Most of this waits for the sound of the last moment. No `evdev`, n
   recorder has the same 50 crates and links the same libraries as without the window.
 * The window links libxkbcommon too, and nothing else is new: `smithay-client-toolkit` speaks Wayland in pure Rust. It has
   5.5 MB, with its own profile `gui`, because it draws on the processor and needs fast code more than a small file.
-* The wrappers add only `xdg-utils`, and for the window the recorder. The one of the user is first. FFmpeg and libva of nixpkgs
+* The wrappers add only `xdg-utils`, and for the window the recorder. FFmpeg and libva of nixpkgs
   look for the drivers in `/run/opengl-driver` by themselves. This needs `hardware.graphics.enable = true`.
 * FFmpeg of nixpkgs is GPL because of x264. Who gives the finished program to others must follow that licence too.
 
@@ -256,24 +257,30 @@ A program of its own, `openclip-ui`. It uses the same `ui.rs` as Windows, so it 
    |     `-- paint.rs   only what is different -> pixels
    |-- shell.rs  Wayland: window, mouse, keys, clipboard, timers
    |     `-- ask.rs   ---- status, save, record, pause, reload ----> openclip.sock
-   `-- player.rs  cut::Reader -> libavcodec -> pictures          (no change there)
+   |-- player.rs  cut::Reader -> eyes.rs -> film.rs  a surface below the window
+   |     |                    `-> ears.rs -> speaker.rs  PipeWire: this is the clock
+   |     `-- trim.rs   cut::cut -> a new clip                   (no change there)
  settings.rs  ------------------- openclip.ini ----------------> settings.rs
 ```
 
 | File | Lines | State | What |
 | --- | --: | --- | --- |
 | `Cargo.toml` | 102 | +23 | Feature, optional crates, second program, profile `gui` |
-| `flake.nix` | 154 | +61 −23 | Second derivation, `libxkbcommon`, menu entry and icon |
-| `ui.rs` | 7137 | +510 −828 | What named Windows went to `ui/shell.rs`. New: what both windows do with the mouse, the keys and time |
-| `ui/shell.rs` | 699 | moved | The window procedure, the keys and the text field of Windows |
+| `flake.nix` | 193 | new | Packages `openclip`, `openclip-ui` and `default`, a shell, and the NixOS module. Playback needed no change there |
+| `ui.rs` | 7152 | +533 −836 | What named Windows went to `ui/shell.rs`. New: what both windows do with the mouse, the keys and time |
+| `ui/shell.rs` | 712 | moved | The window procedure, the keys and the text field of Windows |
 | `look.rs` | 322 | moved | Colours, shadows, glass and the reader for icons, from `gfx.rs` |
 | `gfx.rs` | 649 | +33 −302 | Direct2D, now only for Windows |
-| `cut.rs` | 1557 | +56 | `Reader`: the frames of a clip, for thumbnails and later for playback |
-| `gui.rs` | 84 | new | The start of `openclip-ui` |
-| `linux/shell.rs` | 1189 | new | The window of Wayland, with the same names as `ui/shell.rs` |
-| `linux/gfx.rs` | 778 | new | The same `Canvas` with tiny-skia and cosmic-text |
-| `linux/paint.rs` | 721 | new | From a list to pixels |
-| `linux/player.rs` | 437 | new | libavcodec for thumbnails, the timeline and the picture of the viewer |
+| `cut.rs` | 1620 | +124 −5 | `Reader`: the frames of each track, for the pictures and for the sound |
+| `gui.rs` | 92 | new | The start of `openclip-ui` |
+| `linux/shell.rs` | 1240 | new | The window of Wayland, with the same names as `ui/shell.rs` |
+| `linux/gfx.rs` | 819 | new | The same `Canvas` with tiny-skia and cosmic-text |
+| `linux/paint.rs` | 743 | new | From a list to pixels, and the hole for the video |
+| `linux/player.rs` | 796 | new | The player: when each picture and each sound is due. Its threads, and all that `ui.rs` asks of it |
+| `linux/eyes.rs`, `linux/colour.rs` | 553 | new | libavcodec for the pictures, and from NV12 to the colours of the screen (AVX2) |
+| `linux/ears.rs`, `linux/speaker.rs` | 400 | new | libavcodec for the sound, the PipeWire stream, and the clock |
+| `linux/film.rs` | 201 | new | The `wl_subsurface` below the window |
+| `linux/trim.rs` | 414 | new | Saves a cut: `cut::cut` with x264, the check of the result, names, trash |
 | `linux/field.rs` | 185 | new | The text field |
 | `linux/ask.rs` | 23 | new | One question to the socket, for the window and for the command line |
 | `linux/screens.rs`, `linux/share.rs` | 36 | stubs | The portal chooses the screen. Copies for Discord come later. |
@@ -291,22 +298,55 @@ gets a smaller layout, down to 40 %.
 | Step | State | What |
 | --- | --- | --- |
 | 1 | **done** | Window, library, settings, orders to the recorder, thumbnails, still pictures in viewer and editor |
-| 2 | next | **Playback.** A thread with `cut::Reader` and libavcodec, first on the processor and then with VA-API. The picture goes to a `wl_subsurface` below the window, as NV12 where the compositor takes it, and the window has a transparent hole there. So the compositor scales, and no pixel of the video goes through `paint.rs`. Sound through PipeWire: its clock leads, and the picture follows. |
-| 3 | | **Cut.** `cut::cut` is ready: it takes a decoder and an encoder as functions, and `av.rs` has both. Then `media::levels` for the line of the sound, and the volume of each track. |
-| 4 | | Copies for Discord, input methods (`text-input-v3`) for names in Japanese or Chinese, a line in the tray menu that opens the window |
+| 2 | **done** | Playback with sound in the viewer, the editor and in full screen |
+| 3 | **done** | Cuts as a new clip or over the old one, the line of the loudness, the volume of each track |
+| 4 | next | Copies for Discord, input methods (`text-input-v3`) for names in Japanese or Chinese, a line in the tray menu that opens the window |
 
-Until then the window says it when somebody presses one of these buttons.
+Until then the window says it when somebody presses the button for Discord.
+
+**The video lies below the window.** It is a `wl_subsurface` with its own rhythm, and the window has a transparent hole there.
+The compositor makes it larger or smaller, and no picture of the video goes through `paint.rs`. Three things are different from
+the first plan:
+
+* The pictures are `XRGB8888` and not NV12. Hyprland takes only RGB from shared memory. NV12 needs DMA-BUF, so it comes with
+  phase 3, and VA-API for the player too. Until then the processor decodes: H.264 with 1080 lines and 60 fps needs 15 to 36 % of
+  one slow core, the colours included.
+* The surface is up to 48 points larger than the hole on each side. Hyprland makes round corners on each surface of a window,
+  and without this border the desktop would be visible in the corners of the video.
+* A compositor without `wl_subcompositor` or `wp_viewporter` gets the video drawn into the window. This needs much more of the
+  processor. `OPENCLIP_NO_SUBSURFACE=1` does the same, to find out if a fault comes from there.
+
+**The sound leads.** PipeWire tells when each point of the sound is heard, with the way to the speaker or the headset. The
+picture follows this clock, for the moment when the next refresh is visible. Without a device the clip plays without sound, with
+the clock of the system.
+
+**A cut keeps the old pictures.** Only the ones before the first keyframe are encoded again, with x264, at most about two
+seconds. HEVC and AV1 stay as they are: there the part before the cut stays hidden in the file, and the window says it. Before
+the new clip gets its name, some of its pictures are compared with the old clip. "Overwrite" puts the old clip into the trash.
 
 `openclip-ui --shots OUT CLIPS` draws 73 pictures of all pages to PNG files, without a desktop. This shows a change of the look
 at once.
 
-**Checked** in the same session as the recorder, with a mouse and a keyboard that a program moves: open, search, menus, rename
-with letters like ö and ß, delete, trash, undo, copy a file, save, record, stop, settings and their effect in the recorder,
+**Checked** in the same session as the recorder, with a mouse and a keyboard that a program moves. Step 1: open, search, menus,
+rename with letters like ö and ß, delete, trash, undo, copy a file, save, record, stop, settings and their effect in the recorder,
 recorder off and on, folder dialog with a stand-in for the portal, scales 1, 1.25 and 1.5, tiles, 60 sizes in one second, full
 screen, a compositor that goes away. While nobody touches it, it needs about 0.5 % of one core with the focus, because the dots
-of the button turn, and nothing when the recorder is off. 56 tests, as in the sandbox of Nix too.
+of the button turn, and nothing when the recorder is off.
 
-**Not checked:** Hyprland itself, a real screen with its real rate, a touchpad, dragging a clip to another program, and dead keys.
+Steps 2 and 3. The tests and the main ways through the window ran with both sets of versions:
+
+* 64 tests. In them, clips whose pictures carry a number: each jump shows its picture, and a cut has exactly the pictures from
+  its start to its end, with the sound at its old place.
+* Sound and picture, recorded by OpenClip itself: on average 3 to 23 ms apart, and the recorder is off by 4 to 22 ms alone.
+* On a test screen with 120 Hz, clips with 60 and 30 fps come evenly, without a lost picture.
+* While a clip plays: jumps, the mouse on the line of the time, another workspace, other sizes, scales 1.25, 1.5 and 2, full
+  screen, the end and the start again, delete and undo, rename, close, PipeWire that ends and starts again, no device.
+* Cuts of mp4, mkv and HEVC clips, as a new one and over the old one, louder, and with one track muted.
+* 108 changes of the clip and 36 openings: threads and files stay the same. After a clip is closed the memory goes back.
+
+**Not checked:** Hyprland itself, a real screen with its real rate, real speakers and Bluetooth, a touchpad, dragging a clip to
+another program, and dead keys. The test compositor (wlroots 0.17 without a graphics card) moves a scaled surface by some
+points. This fault is its own, and was corrected there for the tests.
 
 ### Phase 3: pictures without a copy, and the voice chat
 

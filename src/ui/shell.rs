@@ -31,6 +31,19 @@ pub(super) fn how_to_save(s: &Settings) -> String {
     s.keys_text()
 }
 
+/// Windows draws the video into the window like each other picture.
+pub(super) unsafe fn hole(_: &Player, _: &Canvas, _: R, _: f32) -> bool {
+    false
+}
+
+pub(super) fn size_of(p: &Player) -> Option<(u32, u32)> {
+    p.frame.as_ref().map(|i| (i.w, i.h))
+}
+
+impl Ui {
+    pub(super) unsafe fn hold_picture(&mut self) {}
+}
+
 /// Where deleted clips go.
 pub(super) const TRASH: &str = "recycle bin";
 pub(super) const CANNOT_PLAY: &str = "Windows cannot play this file";

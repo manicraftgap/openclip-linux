@@ -4,7 +4,7 @@
 //! talk over the socket of the recorder (linux/ask.rs), and both read the same settings file.
 //!
 //! What it shows and does is in ui.rs, the same file as on Windows. Below that are three files for Linux: linux/gfx.rs draws,
-//! linux/shell.rs is the window of Wayland, and linux/player.rs decodes the clips.
+//! linux/shell.rs is the window of Wayland, and linux/player.rs plays and cuts the clips.
 #![allow(dead_code)] // Many of these files are shared, and the recorder uses the other half of them.
 
 #[cfg(not(target_os = "linux"))]
@@ -47,6 +47,14 @@ mod field;
 mod gfx;
 #[path = "linux/player.rs"]
 mod media;
+#[path = "linux/eyes.rs"]
+mod eyes;
+#[path = "linux/colour.rs"]
+mod colour;
+#[path = "linux/ears.rs"]
+mod ears;
+#[path = "linux/speaker.rs"]
+mod speaker;
 #[path = "linux/paint.rs"]
 mod paint;
 #[path = "linux/screens.rs"]
