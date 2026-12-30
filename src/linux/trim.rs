@@ -204,7 +204,7 @@ pub fn same_picture(old: &Path, new: &Path, a: f64, t: f64) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::audio::{Coder, AAC_BITRATE, AAC_DELAY, FRAME, PARTS, RATE};
+    use crate::audio::{Coder, AAC_BITRATE, AAC_DELAY, FRAME, MIX, PARTS, RATE};
     use crate::mp4::AudioInfo;
 
     pub const FPS: usize = 30;
@@ -214,6 +214,11 @@ pub mod tests {
     /// A clip as the recorder writes it, `len` seconds long, with a keyframe each second. Each picture shows its own number:
     /// ten bars, white = 1. The sound is a tone in each part. The first one is much louder for 0.1 s at each full second.
     pub fn clip(name: &str, len: usize) -> PathBuf {
+        clip_of(name, len, PARTS)
+    }
+
+    /// The same, with other names for the three sounds.
+    fn clip_of(name: &str, len: usize, parts: [&str; 3]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("openclip-player-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("Game 2026-01-01 10-00-00.mp4");
@@ -261,7 +266,7 @@ pub mod tests {
                 c.frame(&mut pcm, true, &mut |f| frames.push(f)).unwrap();
             }
             frames.drain(..(AAC_DELAY / FRAME) as usize);
-            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
+            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { MIX } else { parts[t - 1] }.into() }
         }).collect();
         let v = VideoInfo { width: W as u32, height: H as u32, fps: FPS as u32, sps: &sps, pps: &pps, pps2: None };
         crate::mp4::write(&out, &v, &frames, &sound).unwrap().1
@@ -342,7 +347,7 @@ pub mod tests {
                 assert!((x.1 - i as f64 / FPS as f64).abs() < 0.002, "picture {} at {}", x.0, x.1);
             }
             assert!(!cut::hides(&q, true), "pictures before the cut are in the file");
-            assert_eq!(cut::parts(&q), [true; 3]);
+            assert_eq!(cut::parts(&q).iter().flatten().collect::<Vec<_>>(), ["Game", "Voice", "Microphone"]);
             let len = (to - from) as f64 / FPS as f64;
             let first = a.ceil();
             let want: Vec<f64> = (0..20).map(|i| first + i as f64 - a).filter(|t| *t > 0.03 && *t < len - 0.05).collect();
@@ -370,10 +375,35 @@ pub mod tests {
         assert!((level(&louder) / old - 1.5).abs() < 0.03, "{} and {old}", level(&louder));
         assert_eq!(all(&louder).len(), 4 * FPS);
         // Only the game: one of three equal tones.
-        let game = unsafe { trim(&p, 0.0, 1e9, &Sound { parts: [1.0, 0.0, 0.0], ..Sound::SAME }, false) }.unwrap();
+        let game = unsafe { trim(&p, 0.0, 1e9, &Sound { parts: std::array::from_fn(|i| if i == 0 { 1.0 } else { 0.0 }), ..Sound::SAME }, false) }.unwrap();
         assert!((level(&game) / old - 0.577).abs() < 0.03, "{} and {old}", level(&game));
         let got = marks(&game, 4.0);
         assert!(got.len() == 3 && got.iter().zip([1.0, 2.0, 3.0]).all(|(g, w)| (g - w).abs() < 0.006), "{got:?}");
+        done(&p);
+    }
+
+    /// A browser and a music player in the clip: each one has its place, and its loudness goes to the new file.
+    #[test]
+    fn a_cut_with_programs() {
+        let p = clip_of("programs", 4, ["Game", "Firefox", "Spotify"]);
+        let names = |p: &Path| cut::parts(p).iter().enumerate().filter_map(|(i, n)| Some((i, n.clone()?))).collect::<Vec<_>>();
+        assert_eq!(names(&p), [(0, "Game".to_string()), (3, "Firefox".into()), (4, "Spotify".into())]);
+        let part = |p: &Path, i: usize| {
+            let mut v = vec![[0.0; 2]; RATE as usize / 2];
+            let mut e = Ears::parts(p)[i].take().unwrap();
+            e.go(0.3);
+            e.read(&mut v);
+            loudness(v.as_flattened())
+        };
+        let mut how = Sound::SAME;
+        // The browser twice as loud, and no music.
+        (how.parts[3], how.parts[4]) = (2.0, 0.0);
+        let q = unsafe { trim(&p, 0.0, 1e9, &how, false) }.unwrap();
+        assert_eq!(names(&q), [(0, "Game".to_string()), (3, "Firefox".into())]);
+        assert!((part(&q, 0) / part(&p, 0) - 1.0).abs() < 0.03 && (part(&q, 3) / part(&p, 3) - 2.0).abs() < 0.06);
+        // The mix has both: 1 and 2 together are 2.236.
+        let mix = loudness(&Ears::open(&q, &|| true).unwrap().piece(0.3, 0.8));
+        assert!((mix / part(&p, 0) - 2.236).abs() < 0.08, "{}", mix / part(&p, 0));
         done(&p);
     }
 

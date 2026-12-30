@@ -15,7 +15,7 @@ pub use files::*;
 pub mod trim;
 pub use trim::{make_cut, own_name, same_picture, trim};
 
-use crate::audio::RATE;
+use crate::audio::{RATE, SOUNDS};
 pub use crate::ears::levels;
 use crate::ears::{Ear, Ears, Point};
 pub use crate::eyes::{each_frame, thumb, Reel};
@@ -108,7 +108,7 @@ struct Block {
     /// The place of its first point in the clip.
     at: i64,
     used: usize,
-    /// The complete sound. After `load_parts` also game, voice and microphone.
+    /// The complete sound. After `load_parts` also each separate sound, empty when the clip does not have it.
     lanes: Vec<Vec<Point>>,
 }
 
@@ -162,7 +162,7 @@ struct State {
     /// The volume of the last point: it goes to `volume` in small steps, so that nothing clicks.
     soft: f32,
     gain: f32,
-    parts: [f32; 3],
+    parts: [f32; SOUNDS],
 }
 
 impl State {
@@ -252,7 +252,7 @@ impl Player {
         let core = Arc::new(Core::default());
         {
             let mut s = core.state();
-            (s.want, s.volume, s.soft, s.gain, s.parts) = (Some(0.0), 1.0, 1.0, 1.0, [1.0; 3]);
+            (s.want, s.volume, s.soft, s.gain, s.parts) = (Some(0.0), 1.0, 1.0, 1.0, [1.0; SOUNDS]);
         }
         let (c, file) = (core.clone(), path.to_path_buf());
         std::thread::spawn(move || {
@@ -354,7 +354,7 @@ impl Player {
         self.core.state().gain = g;
     }
     /// Game, voice and microphone. 1.0 = no change.
-    pub fn levels(&self, v: [f32; 3]) {
+    pub fn levels(&self, v: [f32; SOUNDS]) {
         self.core.state().parts = v;
     }
     /// Get the separate sounds of the clip ready, so that `levels` works.
@@ -592,7 +592,7 @@ fn listen(path: &Path, core: &Arc<Core>) -> Result<()> {
             c.bell.notify_all();
         }
     });
-    let mut parts: Option<[Option<Ear>; 3]> = None;
+    let mut parts: Option<[Option<Ear>; SOUNDS]> = None;
     let mut pos = 0;
     loop {
         let (jump, with_parts) = {
@@ -616,8 +616,9 @@ fn listen(path: &Path, core: &Arc<Core>) -> Result<()> {
         let mut lanes = vec![vec![[0.0; 2]; BLOCK]];
         let any = ears.read(&mut lanes[0]);
         for p in parts.iter_mut().flatten() {
-            let mut v = vec![[0.0; 2]; BLOCK];
+            let mut v = vec![];
             if let Some(e) = p {
+                v.resize(BLOCK, [0.0; 2]);
                 e.read(&mut v);
             }
             lanes.push(v);
@@ -659,12 +660,13 @@ impl Tape for Mouth {
             let from = b.used;
             let n = (BLOCK - from).min(out.len() - done);
             // The levels of the separate sounds. Without a change the complete sound of the clip is right, and exactly the same.
-            let own = b.lanes.len() == 4 && parts != [1.0; 3];
+            let own = b.lanes.len() > 1 && parts != [1.0; SOUNDS];
             for (k, o) in out[done..done + n].iter_mut().enumerate() {
                 soft += (volume - soft) * 0.002;
                 for c in 0..2 {
-                    let v = if own { (0..3).map(|i| b.lanes[i + 1][from + k][c] * parts[i]).sum() } else { b.lanes[0][from + k][c] };
-                    o[c] = if gain == 1.0 { v } else { crate::cut::louder(v, gain) } * soft;
+                    let v = if own { b.lanes[1..].iter().zip(&parts).filter_map(|(l, level)| Some(l.get(from + k)?[c] * level)).sum() } else { b.lanes[0][from + k][c] };
+                    // With a louder part the sum can be too much, as with more loudness for all.
+                    o[c] = if gain == 1.0 && !own { v } else { crate::cut::louder(v, gain) } * soft;
                 }
             }
             b.used += n;

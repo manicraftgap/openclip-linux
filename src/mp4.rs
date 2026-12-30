@@ -111,7 +111,7 @@ pub struct AudioInfo {
     /// Silence before the first audio sample, in ms.
     pub lead_ms: u32,
     pub bitrate: u32,
-    pub name: &'static str,
+    pub name: String,
 }
 
 const A_RATE: u32 = 48000;
@@ -404,7 +404,7 @@ fn build_moov(v: &VideoInfo, frames: &[Frame], audio: &[AudioInfo], data_start: 
                 });
             });
             bx(m, b"mdia", |m| {
-                mdhd_hdlr(m, A_RATE, a_samples, b"soun", a.name);
+                mdhd_hdlr(m, A_RATE, a_samples, b"soun", &a.name);
                 bx(m, b"minf", |m| {
                     bx(m, b"smhd", |m| zeros(m, 8));
                     dinf(m);

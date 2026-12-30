@@ -85,6 +85,8 @@ pub struct Stats {
     pub sound: usize,
     pub tracks: usize,
     pub devices: [String; 2],
+    #[cfg(target_os = "linux")]
+    pub playing: String,
     pub opens: u32,
     pub jumps: u32,
     /// The last save: time in ms, and bytes.
@@ -190,11 +192,10 @@ fn clip_audio(sh: &audio::AudioShared, first: u64, last: u64, fps: u32) -> Vec<m
         sh.wake();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let names = std::iter::once("OpenClip").chain(audio::PARTS);
-    let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().zip(names).map(|(ring, name)| {
+    let mut v: Vec<mp4::AudioInfo> = sh.rings.lock().unwrap().iter().map(|ring| {
         let (got, frames) = ring.range(k_start, k_end);
         let lead_ms = (((got as i64 * FRAME - d0).max(0) * 1000 + RATE / 2) / RATE) as u32;
-        mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name }
+        mp4::AudioInfo { frames, lead_ms, bitrate: audio::AAC_BITRATE, name: ring.name.clone() }
     }).collect();
     let mix = v.remove(0);
     if mix.frames.is_empty() {
@@ -758,6 +759,8 @@ fn record(cfg: &Config, shared: &Arc<Shared>) -> Result<bool> {
                 (s.sound, s.tracks) = (r.iter().map(|r| r.bytes()).sum(), r.len());
                 (s.opens, s.jumps) = (a.opens.load(Ordering::Relaxed), a.resyncs.load(Ordering::Relaxed));
                 s.devices.clone_from(&a.devices.lock().unwrap());
+                #[cfg(target_os = "linux")]
+                s.playing.clone_from(&a.playing.lock().unwrap());
             }
         }
 

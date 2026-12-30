@@ -763,7 +763,7 @@ fn run_inner(sh: Arc<AudioShared>, start_qpc: i64, desktop: Option<&str>, mic: O
             if (apart || (mic.is_some() && desktop.is_some())) && !split {
                 split = true;
                 let mut r = sh.rings.lock().unwrap();
-                let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
+                let parts = [r[0].twin(true, PARTS[0]), r[0].twin(false, PARTS[1]), r[0].twin(false, PARTS[2])];
                 r.extend(parts);
                 // The encoders of the parts start with the next frame of the lanes.
                 r[1..].iter_mut().for_each(|r| r.fill((lanes[0].flushed / FRAME) as u64));

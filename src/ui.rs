@@ -8,7 +8,8 @@
 //! windows, except one text field while the user types.
 
 use crate::dust::{Dust, Piece};
-use crate::cut::Sound;
+use crate::audio::{PARTS, SOUNDS};
+use crate::cut::{Names, Sound};
 use crate::gfx::*;
 use crate::media::{self, Binned, Clip, Player};
 use crate::motion::Motion;
@@ -262,7 +263,7 @@ enum Act {
     GainReset,
     /// The menu with the separate sounds.
     SoundMenu,
-    /// One sound on or off. 0 to 2 = `audio::PARTS`, 3 = the whole sound of a clip without parts.
+    /// One sound on or off, by its place in `cut::Names`. `SOUNDS` = the whole sound of a clip without parts.
     PartOff(usize),
     PartLevel(usize),
     Prev,
@@ -340,6 +341,18 @@ enum Menu {
     Devices(bool),
     /// The open programs, to add a missing game.
     Games,
+}
+
+/// For tests: which of game, voice and microphone a clip has. No programs.
+#[cfg(test)]
+fn three(on: [bool; 3]) -> Names {
+    std::array::from_fn(|i| on.get(i).is_some_and(|x| *x).then(|| PARTS[i].to_string()))
+}
+
+/// A loudness in whole percent, 2.0 at most. It holds a little at 100 %.
+fn whole(g: f32) -> f32 {
+    let g = (g.clamp(0.0, 2.0) * 100.0).round() / 100.0;
+    if (g - 1.0).abs() < 0.035 { 1.0 } else { g }
 }
 
 /// One line of a menu.
@@ -449,7 +462,7 @@ enum Done {
     Strip(PathBuf, usize, Img),
     Levels(PathBuf, Vec<f32>),
     /// Which separate sounds the clip has.
-    Parts(PathBuf, [bool; 3]),
+    Parts(PathBuf, Names),
     /// How much of the file for Discord is done, then the file.
     Step(f32),
     /// True: the copy has no sound, because Windows cannot decode it.
@@ -656,10 +669,12 @@ struct Ui {
     cut: (f64, f64),
     /// Loudness of the new clip. 1.0 = no change.
     gain: f32,
-    /// Game, voice and microphone: the level, and false when it is off.
-    parts: [(f32, bool); 3],
+    /// Game, voice, microphone, and the programs: the level, and false when it is off.
+    parts: [(f32, bool); SOUNDS],
     /// Which of them the open clip has.
-    has: [bool; 3],
+    has: Names,
+    /// The width of the names in the menu with the sounds.
+    names_w: f32,
     /// The loudness and the mouse at the start of a drag.
     gain_from: (f32, f32),
     /// The place of the timeline, for the level line.
@@ -959,8 +974,9 @@ impl Ui {
             filled_at: Instant::now(),
             trouble: None,
             gain: 1.0,
-            parts: [(1.0, true); 3],
-            has: [false; 3],
+            parts: [(1.0, true); SOUNDS],
+            has: Default::default(),
+            names_w: 52.0,
             gain_from: (1.0, 0.0),
             wave_box: R::default(),
             saving: false,
@@ -1397,15 +1413,18 @@ impl Ui {
         }
 
         // A new version: a button on each page, until it is here.
+        // On Linux: the recorder from before the update still runs.
+        const NAME: &str = if cfg!(windows) { "Update" } else { "Restart recorder" };
         let on = self.update.version().is_some();
         let a = self.mo.on("update", on, 36.0);
         if a > 0.0 {
             let t = match &self.update {
-                update::State::Loading(_, x) => format!("{} %", (x * 100.0) as u32),
-                _ => "Update".to_string(),
+                update::State::Loading(_, x) if cfg!(windows) => format!("{} %", (x * 100.0) as u32),
+                update::State::Loading(..) => "Restarting".into(),
+                _ => NAME.to_string(),
             };
             // One width for both texts, so the row does not move.
-            let w = c.g.text_width("Update", 13.0, true) + 45.0;
+            let w = c.g.text_width(NAME, 13.0, true) + 45.0;
             let q = r(free - w, y, w, 30.0);
             let was = std::mem::replace(&mut self.ghost, !on);
             c.group(a, 0.0, 1.0, r(q.x + 14.0 * (1.0 - a), q.y, q.w, q.h), || self.button(c, q, Some(icons::DOWNLOAD), &t, Act::Update, false));
@@ -2208,8 +2227,8 @@ impl Ui {
             }
             Menu::Save => (228.0, vec![key("Save as new clip", icons::FILE, Act::SaveCut(false), "N"), key("Overwrite this clip", icons::REFRESH, Act::SaveCut(true), "O")]),
             Menu::Parts => {
-                let v: Vec<Line> = (0..3).filter(|i| self.has[*i]).map(Line::Part).collect();
-                (300.0, if v.is_empty() { vec![Line::Part(3)] } else { v })
+                let v: Vec<Line> = (0..SOUNDS).filter(|i| self.has[*i].is_some()).map(Line::Part).collect();
+                (318.0 + self.names_w, if v.is_empty() { vec![Line::Part(SOUNDS)] } else { v })
             }
             Menu::Pill => {
                 let on = self.state != 4;
@@ -2241,6 +2260,11 @@ impl Ui {
         if !open && k <= 0.0 {
             self.menu_was = None;
             return;
+        }
+        if kind == Menu::Parts {
+            // As wide as the longest name. A very long one gets dots.
+            let programs = self.has.iter().skip(PARTS.len()).flatten();
+            self.names_w = programs.map(|n| c.g.text_width(n, 13.0, false) + 6.0).fold(52.0, f32::max).min(230.0);
         }
         let (w, lines) = self.lines(&kind);
         let ih = 32.0;
@@ -2342,8 +2366,15 @@ impl Ui {
 
     /// One sound in the menu: a click on the icon turns it off, the slider sets the loudness.
     unsafe fn part_line(&mut self, c: &Canvas, q: R, i: usize) {
-        let (level, on, most) = if i < 3 { (self.parts[i].0, self.parts[i].1, 1.0) } else { (self.gain, self.gain > 0.0, 2.0) };
-        let (name, icon, off) = [("Game", icons::DEVICE_GAMEPAD_2, icons::DEVICE_GAMEPAD_2), ("Voice", icons::HEADSET, icons::HEADSET_OFF), ("Mic", icons::MICROPHONE, icons::MICROPHONE_OFF), ("Sound", icons::VOLUME, icons::VOLUME_OFF)][i];
+        let (level, on) = if i < SOUNDS { self.parts[i] } else { (self.gain, self.gain > 0.0) };
+        let program = self.has.get(i).cloned().flatten().unwrap_or_default();
+        let (name, icon, off) = match i {
+            0 => ("Game", icons::DEVICE_GAMEPAD_2, icons::DEVICE_GAMEPAD_2),
+            1 => ("Voice", icons::HEADSET, icons::HEADSET_OFF),
+            2 => ("Mic", icons::MICROPHONE, icons::MICROPHONE_OFF),
+            SOUNDS => ("Sound", icons::VOLUME, icons::VOLUME_OFF),
+            _ => (&program[..], icons::APP_WINDOW, icons::APP_WINDOW),
+        };
         let k = self.mo.on(("part", i), on, 34.0);
         let b = r(q.x + 1.0, q.y + 1.0, 34.0, 34.0);
         let l = self.lit(b, &Act::PartOff(i));
@@ -2352,20 +2383,23 @@ impl Ui {
         // The sign with the line fades over the other one.
         c.group(k, 0.0, 1.0, b, || c.icon(icon, b, 18.0, col));
         c.group(1.0 - k, 0.0, 1.0, b, || c.icon(off, b, 18.0, col));
-        c.text(name, r(q.x + 43.0, q.y - 0.5, 52.0, q.h), 13.0, false, Al::L, mix(DIM, WHITE, k));
-        let t = r(q.x + 98.0, q.y + q.h / 2.0 - 2.0, q.w - 98.0 - 66.0, 4.0);
+        c.text(name, r(q.x + 43.0, q.y - 0.5, self.names_w, q.h), 13.0, false, Al::L, mix(DIM, WHITE, k));
+        let x = 54.0 + self.names_w;
+        let t = r(q.x + x, q.y + q.h / 2.0 - 2.0, q.w - x - 66.0, 4.0);
         let ms = if self.is_down(&Act::PartLevel(i)) { 0.0 } else { 60.0 };
-        c.group(0.4 + 0.6 * k, 0.0, 1.0, q, || self.slider(c, t, level / most, 9.0, Act::PartLevel(i), ms));
+        c.group(0.4 + 0.6 * k, 0.0, 1.0, q, || self.slider(c, t, level / 2.0, 9.0, Act::PartLevel(i), ms));
         let s = if on { format!("{:.0} %", level * 100.0) } else { "Off".to_string() };
         c.text(&s, r(q.right() - 58.0, q.y - 0.5, 50.0, q.h), 13.0, false, Al::R, mix(DIM, WHITE, k));
     }
 
-    unsafe fn set_part(&mut self, i: usize, level: f32) {
-        if i < 3 {
+    /// `at`: the place on the slider. Its middle is 100 %.
+    unsafe fn set_part(&mut self, i: usize, at: f32) {
+        if i < SOUNDS {
             // 0 is the same as off. The slider starts at 100 % when the sound comes back.
-            self.parts[i] = ((level.clamp(0.0, 1.0) * 100.0).round() / 100.0, level > 0.005);
+            let level = whole(at * 2.0);
+            self.parts[i] = (level, level > 0.0);
         } else {
-            self.set_gain(level * 2.0);
+            self.set_gain(at * 2.0);
         }
         self.tell_parts();
     }
@@ -2447,7 +2481,7 @@ impl Ui {
 
     /// The changes to the sound of the open clip.
     fn sound(&self) -> Sound {
-        let level = [0, 1, 2].map(|i| if !self.has[i] { 1.0 } else if self.parts[i].1 { self.parts[i].0 } else { 0.0 });
+        let level = std::array::from_fn(|i| if self.has[i].is_none() { 1.0 } else if self.parts[i].1 { self.parts[i].0 } else { 0.0 });
         Sound { gain: self.gain, parts: level, only_mix: false, ..Sound::SAME }
     }
 
@@ -3227,6 +3261,13 @@ impl Ui {
                 ("Time corrections", t("jumps")),
             ]));
         }
+        // What gets a track of its own now, one line for each.
+        #[cfg(target_os = "linux")]
+        const NAMES: [&str; 12] = ["Track 1", "Track 2", "Track 3", "Track 4", "Track 5", "Track 6", "Track 7", "Track 8", "Track 9", "Track 10", "Track 11", "Track 12"];
+        #[cfg(target_os = "linux")]
+        if let Some(v) = self.stats.get("playing").filter(|v| !v.is_empty()) {
+            out.push((1, "Playing now", v.split('\t').zip(NAMES).map(|(p, n)| (n, p.to_string())).collect()));
+        }
         let mut last = vec![("Version", update::VERSION.to_string())];
         if self.stats.is_empty() {
             last.push(("Recorder", "Does not run".into()));
@@ -3679,7 +3720,7 @@ impl Ui {
         self.open_nr += 1;
         self.cut = (0.0, 0.0);
         self.gain = 1.0;
-        self.parts = [(1.0, true); 3];
+        self.parts = [(1.0, true); SOUNDS];
         self.drag_pos = None;
         self.jumped = Instant::now();
         if self.view.page == Page::Library && !same {
@@ -3692,7 +3733,7 @@ impl Ui {
         }
         if !same || v.page != Page::Editor {
             (self.strip, self.wave, self.wave_was) = (vec![(None, None, Instant::now()); STRIP], vec![], vec![]);
-            self.has = [false; 3];
+            self.has = Default::default();
         }
         if let Some(s) = &self.surf {
             s.forget("video");
@@ -3841,6 +3882,9 @@ impl Ui {
                         self.update = u;
                     }
                 }
+                #[cfg(target_os = "linux")]
+                Done::Installed(true) => self.update = update::State::Unknown,
+                #[cfg(windows)]
                 Done::Installed(true) => self.restart = true,
                 Done::Installed(false) => {
                     if let Some(v) = self.update.version() {
@@ -3972,6 +4016,11 @@ impl Ui {
 
     unsafe fn refresh(&mut self) {
         let state = rec_state();
+        #[cfg(target_os = "linux")]
+        if !matches!(self.update, update::State::Loading(..)) {
+            let old = state != 0 && crate::ask::recorder_is_old();
+            self.update = if old { update::State::New(String::new()) } else { update::State::Unknown };
+        }
         // What the button must also tell.
         let ask = |n: usize| rec_info(n);
         let mut values = false;
@@ -4343,9 +4392,7 @@ impl Ui {
     }
 
     unsafe fn set_gain(&mut self, g: f32) {
-        // It holds a little at 100 %.
-        let g = (g.clamp(0.0, 2.0) * 100.0).round() / 100.0;
-        self.gain = if (g - 1.0).abs() < 0.035 { 1.0 } else { g };
+        self.gain = whole(g);
         if let Some(p) = &self.player {
             p.gain(self.gain);
         }
@@ -4621,11 +4668,11 @@ impl Ui {
             Act::SoundMenu => {
                 let b = self.sound_at;
                 self.menu = Some((b.x - 7.0, b.y - 6.0, Menu::Parts));
-                if let (true, Some(p)) = (self.has.contains(&true), &self.player) {
+                if let (true, Some(p)) = (self.has.iter().any(|n| n.is_some()), &self.player) {
                     p.load_parts();
                 }
             }
-            Act::PartOff(3) => self.set_gain(if self.gain > 0.0 { 0.0 } else { 1.0 }),
+            Act::PartOff(SOUNDS) => self.set_gain(if self.gain > 0.0 { 0.0 } else { 1.0 }),
             Act::PartOff(i) => {
                 let p = &mut self.parts[i];
                 *p = if p.0 == 0.0 { (1.0, true) } else { (p.0, !p.1) };
@@ -4757,6 +4804,10 @@ impl Ui {
                                 tell(Done::Update(update::State::Loading(v.clone(), x)));
                             }
                         });
+                        #[cfg(target_os = "linux")]
+                        if ok {
+                            open_window(&[]);
+                        }
                         tell(Done::Installed(ok));
                     });
                 }
@@ -4962,8 +5013,8 @@ impl Ui {
             }
             VK_LEFT | VK_RIGHT if matches!(self.focus, Some(Act::PartLevel(_))) => {
                 let Some(Act::PartLevel(i)) = self.focus else { return };
-                let now = if i < 3 { self.parts[i].0 } else { self.gain / 2.0 };
-                self.set_part(i, now + if k == VK_LEFT { -0.05 } else { 0.05 });
+                let now = if i < SOUNDS { self.parts[i].0 } else { self.gain } / 2.0;
+                self.set_part(i, now + if k == VK_LEFT { -0.025 } else { 0.025 });
             }
             VK_LEFT if alt => self.act(Act::Back),
             VK_RIGHT if alt => self.act(Act::Forward),
@@ -5369,13 +5420,16 @@ pub fn shots(out: &Path, clips: &Path) {
         snap(&mut ui, "08-editor-discord-ready.png", w, h);
         ui.shared = None;
         // The menu with the sounds: three of them, and a clip without separate sounds.
-        (ui.has, ui.parts) = ([true; 3], [(0.8, true), (0.55, false), (1.0, true)]);
+        (ui.has, ui.parts) = (std::array::from_fn(|i| PARTS.get(i).map(|n| n.to_string())), [(1.0, true); SOUNDS]);
+        (ui.parts[0].0, ui.parts[1]) = (0.8, (0.55, false));
         let b = ui.sound_at;
         ui.menu = Some((b.x - 7.0, b.y - 6.0, Menu::Parts));
         snap(&mut ui, "08-editor-sounds.png", w, h);
-        ui.has = [false; 3];
+        (ui.has[3], ui.has[4], ui.parts[3].0) = (Some("Firefox: Lo-fi beats to relax and study to, live - YouTube".into()), Some("Spotify".into()), 1.6);
+        snap(&mut ui, "08-editor-programs.png", w, h);
+        ui.has = Default::default();
         snap(&mut ui, "08-editor-sound.png", w, h);
-        ui.parts = [(1.0, true); 3];
+        ui.parts = [(1.0, true); SOUNDS];
         ui.menu = None;
         ui.fail("Cut not saved");
         snap(&mut ui, "08-editor-small-error.png", MIN.0, MIN.1);
@@ -6192,10 +6246,11 @@ mod live {
                 alone(name, toast::W + 2.0 * toast::PAD, toast::H + 2.0 * toast::PAD, &mut |c| Toast { kind, img: img.clone(), len: len.map(|l| l as _), hotkey: "F8".into(), keys: keys.keys_text(), record: None }.draw(c));
             }
             let (pad, high, size) = (tray::PAD, 120.0, (ui.w, ui.h));
-            (ui.has, ui.parts) = ([true; 3], [(0.8, true), (0.55, true), (1.0, true)]);
+            (ui.has, ui.parts) = (three([true; 3]), [(1.0, true); SOUNDS]);
+            (ui.parts[0].0, ui.parts[1].0) = (0.8, 0.55);
             (ui.w, ui.h, ui.menu) = (300.0 + 2.0 * pad, high + 2.0 * pad, Some((pad, pad + high, Menu::Parts)));
             alone("sounds.png", ui.w, ui.h, &mut |c| ui.draw_menu(c));
-            (ui.menu, ui.menu_was, ui.has, ui.parts) = (None, None, [false; 3], [(1.0, true); 3]);
+            (ui.menu, ui.menu_was, ui.has, ui.parts) = (None, None, Default::default(), [(1.0, true); SOUNDS]);
             (ui.w, ui.h) = size;
             if std::env::var("OPENCLIP_NO_FILM").is_ok() {
                 return;
@@ -6382,26 +6437,27 @@ mod live {
             let first = ui.clips[0].path.clone();
             ui.go(View { page: Page::Editor, clip: Some(first.clone()) });
             let t = Instant::now();
-            while t.elapsed().as_secs() < 5 && (ui.has != [true; 3] || ui.length() < 1.0 || ui.cut.1 == 0.0) {
+            while t.elapsed().as_secs() < 5 && (ui.has != three([true; 3]) || ui.length() < 1.0 || ui.cut.1 == 0.0) {
                 pump(50);
             }
-            assert_eq!(ui.has, [true; 3]);
+            assert_eq!(ui.has, three([true; 3]));
             assert!(!ui.is_changed());
             settle();
             click(h, |a| *a == Act::SoundMenu);
             settle();
             // The voice goes off, and the menu stays.
             click(h, |a| *a == Act::PartOff(1));
-            assert!(ui.menu.is_some() && ui.sound().parts == [1.0, 0.0, 1.0] && ui.is_changed());
+            assert!(ui.menu.is_some() && ui.sound().parts[..3] == [1.0, 0.0, 1.0] && ui.is_changed());
             let q = place(|a| *a == Act::PartLevel(0));
             mouse(h, WM_LBUTTONDOWN, q.x + 9.0 + (q.w - 18.0) * 0.25, q.y + 17.0);
+            assert_eq!(ui.sound().parts[..3], [0.5, 0.0, 1.0]);
             mouse(h, WM_MOUSEMOVE, q.x + 9.0 + (q.w - 18.0) * 0.5, q.y + 17.0);
             mouse(h, WM_LBUTTONUP, q.x + 9.0 + (q.w - 18.0) * 0.5, q.y + 17.0);
-            assert!(ui.menu.is_some() && ui.sound().parts == [0.5, 0.0, 1.0], "{:?}", ui.sound());
+            assert!(ui.menu.is_some() && ui.sound().parts[..3] == [1.0, 0.0, 1.0], "{:?}", ui.sound());
             // To the left end: off. The icon brings it back.
             mouse(h, WM_LBUTTONDOWN, q.x + 9.0, q.y + 17.0);
             mouse(h, WM_LBUTTONUP, q.x + 9.0, q.y + 17.0);
-            assert_eq!(ui.sound().parts, [0.0, 0.0, 1.0]);
+            assert_eq!(ui.sound().parts[..3], [0.0, 0.0, 1.0]);
             click(h, |a| *a == Act::PartOff(0));
             click(h, |a| *a == Act::PartOff(1));
             assert!(!ui.is_changed());
@@ -6422,7 +6478,7 @@ mod live {
             println!("for Discord after {} ms, {:?}", t.elapsed().as_millis(), steps);
             let copies = std::fs::read_dir(std::env::temp_dir().join("OpenClip")).unwrap().flatten().map(|f| f.path().join("OpenClip sounds.mp4"));
             let small = copies.filter(|f| f.exists()).last().unwrap();
-            assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small) == [false; 3]);
+            assert!(std::fs::metadata(&small).unwrap().len() < 20_000_000 && crate::cut::parts(&small) == three([false; 3]));
             pump(2000);
             settle();
             // Save it as a new clip: only two sounds are left.
@@ -6436,7 +6492,7 @@ mod live {
             let new = ui.view.clip.clone().unwrap();
             assert_ne!(new, first);
             pump(500);
-            assert_eq!((ui.has, crate::cut::parts(&new)), ([true, false, true], [true, false, true]));
+            assert_eq!((ui.has.clone(), crate::cut::parts(&new)), (three([true, false, true]), three([true, false, true])));
             let _ = DestroyWindow(h);
             std::fs::remove_file(&new).unwrap();
         }

@@ -21,6 +21,10 @@ const SILENT_BEFORE_SKIP: u32 = 4;
 
 /// The last seconds of AAC frames. Frame k has the number `first + position`.
 pub struct AudioRing {
+    /// The name of its track in a clip.
+    pub name: String,
+    /// The program that it is for, and a number. Another program in the same ring gets another number.
+    pub program: (String, u32),
     pub(crate) frames: VecDeque<Arc<[u8]>>,
     pub first: u64,
     max: usize,
@@ -28,10 +32,15 @@ pub struct AudioRing {
 
 impl AudioRing {
     /// Another ring for the same time. With `same` it holds the same sound, else silence.
-    pub fn twin(&self, same: bool) -> AudioRing {
+    pub fn twin(&self, same: bool, name: &str) -> AudioRing {
         let silent: Arc<[u8]> = Arc::from(&SILENT_FRAME[..]);
         let frames = if same { self.frames.clone() } else { self.frames.iter().map(|_| silent.clone()).collect() };
-        AudioRing { frames, first: self.first, max: self.max }
+        AudioRing { name: name.into(), program: Default::default(), frames, first: self.first, max: self.max }
+    }
+    /// All of it is silence.
+    #[cfg(target_os = "linux")]
+    pub fn silent(&self) -> bool {
+        self.frames.iter().all(|f| f[..] == SILENT_FRAME)
     }
     /// Silence until frame `end`.
     pub(crate) fn fill(&mut self, end: u64) {
@@ -63,11 +72,18 @@ impl AudioRing {
     }
 }
 
+/// The name of the track with the mix.
+pub const MIX: &str = "OpenClip";
 /// The names of the separate tracks in a clip. The editor finds them by these names.
 pub const PARTS: [&str; 3] = ["Game", "Voice", "Microphone"];
+/// After them come programs, each with its own name: a browser, a music player. So many separate tracks can a clip have.
+/// The recorder makes them only on Linux.
+pub const SOUNDS: usize = PARTS.len() + 16;
+/// The first part: the game on Windows. On Linux each program has a part of its own, and this is the rest.
+pub const REST: &str = if cfg!(windows) { PARTS[0] } else { "Other" };
 
 pub struct AudioShared {
-    /// The mix of all sound, then the separate parts. The parts are only there when there is more than one source.
+    /// The mix of all sound, then `REST`, the voice chat, the microphone, then programs. All but the mix are only there when there is more than one source.
     pub rings: Mutex<Vec<AudioRing>>,
     pub quit: AtomicBool,
     /// Times a source jumped to a new position (after silence or a glitch).
@@ -80,6 +96,9 @@ pub struct AudioShared {
     pub(crate) waker: Mutex<Option<Waker>>,
     /// The ids of the devices in use: desktop sound, microphone.
     pub devices: Mutex<[String; 2]>,
+    /// The programs that play now, for the state of the recorder.
+    #[cfg(target_os = "linux")]
+    pub playing: Mutex<String>,
     /// Loudness of the microphone in percent. It can change while the recorder runs.
     pub(crate) mic_volume: Arc<AtomicU32>,
 }
@@ -87,13 +106,15 @@ pub struct AudioShared {
 impl AudioShared {
     pub fn new(seconds: u32, mic_volume: Arc<AtomicU32>) -> Arc<Self> {
         Arc::new(AudioShared {
-            rings: Mutex::new(vec![AudioRing { frames: VecDeque::new(), first: 0, max: (seconds as i64 * RATE / FRAME + 2) as usize }]),
+            rings: Mutex::new(vec![AudioRing { name: MIX.into(), program: Default::default(), frames: VecDeque::new(), first: 0, max: (seconds as i64 * RATE / FRAME + 2) as usize }]),
             quit: AtomicBool::new(false),
             resyncs: AtomicU32::new(0),
             late: AtomicU32::new(0),
             opens: AtomicU32::new(0),
             waker: Mutex::new(None),
             devices: Default::default(),
+            #[cfg(target_os = "linux")]
+            playing: Default::default(),
             mic_volume,
         })
     }

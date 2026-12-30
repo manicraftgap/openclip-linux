@@ -4,13 +4,14 @@
 //! Sync rule: as on Windows, see `lanes.rs`. PipeWire gives each packet the time of its cycle on the same clock as the
 //! frames of the video, so there is nothing to measure.
 //!
-//! While a program for voice chat plays, it has a part of its own, and the game too: see wires.rs. The mix does not change.
+//! A program for voice chat has a part of its own, and so has each other stream that plays: see wires.rs. The mix does not
+//! change.
 
 use crate::av::{self, ff};
 pub use crate::lanes::*;
 use crate::os::{now, thread_id, Waker};
 use crate::pw::{self, sys, Link};
-use crate::wires::{Ends, Wires};
+use crate::wires::{Ends, Playback, Wires};
 use pipewire::keys::*;
 use pipewire::properties::properties;
 use pipewire::spa::{param::ParamType, pod::Pod, pod::Property, utils::Direction, utils::SpaTypes};
@@ -34,16 +35,33 @@ const EVERY: i64 = 250_000_000;
 
 const NS: i64 = 1_000_000_000;
 
-/// The whole output, the voice chat, the microphone, and the output without the voice chat.
-type Lanes = Rc<RefCell<[Lane; 4]>>;
+/// The whole output, the voice chat, the microphone, and what has no part of its own. Then the programs.
+type Lanes = Rc<RefCell<Vec<Lane>>>;
 
-/// Where a sound comes from. The number is its lane.
+/// So many streams can have a part of their own at the same time. More share one with the same program, or are in `REST`.
+/// Each one that plays needs about 1 % of one processor for its encoder.
+const PROGRAMS: usize = 10;
+
+/// Where a sound comes from.
 #[derive(Clone, Copy, PartialEq)]
 enum From {
-    Output = 0,
-    Voice = 1,
-    Mic = 2,
-    Game = 3,
+    Output,
+    Voice,
+    Mic,
+    Rest,
+    Program(usize),
+}
+
+impl From {
+    fn lane(self) -> usize {
+        match self {
+            From::Output => 0,
+            From::Voice => 1,
+            From::Mic => 2,
+            From::Rest => 3,
+            From::Program(i) => 4 + i,
+        }
+    }
 }
 
 /// The format of all sound here: 48 kHz, stereo, 16 bits.
@@ -85,14 +103,16 @@ fn tell(told: &Told, line: String) {
 
 impl Source {
     /// `want`: the name of the device in PipeWire (`node.name`). Empty = the default one.
-    fn open(link: &Link, from: From, want: &str, lanes: &Lanes, start: i64, sh: &Arc<AudioShared>, told: &Told) -> Result<Source> {
+    /// `output`: the output of the clip, as far as it is known.
+    fn open(link: &Link, from: From, want: &str, lanes: &Lanes, start: i64, sh: &Arc<AudioShared>, told: &Told, output: &Rc<Cell<u32>>) -> Result<Source> {
         let (what, name) = match from {
             From::Output => ("Desktop sound", "openclip.desktop"),
             From::Voice => ("Voice chat", "openclip.voice"),
             From::Mic => ("Microphone", "openclip.microphone"),
-            From::Game => ("Game", "openclip.game"),
+            From::Rest => ("Other sound", "openclip.other"),
+            From::Program(_) => ("One program", "openclip.program"),
         };
-        // The other two get their wires from wires.rs.
+        // The others get their wires from wires.rs.
         let device = matches!(from, From::Output | From::Mic);
         let mut p = properties! {
             *MEDIA_TYPE => "Audio",
@@ -114,7 +134,9 @@ impl Source {
         }
         let stream = StreamRc::new(link.core.clone(), "OpenClip", p).map_err(pw::err(what))?;
         let (lanes, sh, told, failed) = (lanes.clone(), sh.clone(), told.clone(), Rc::new(Cell::new(false)));
-        let (sh2, failed2) = (sh.clone(), failed.clone());
+        let (sh2, failed2, output) = (sh.clone(), failed.clone(), output.clone());
+        let cycle = Rc::new(Cell::new(std::ptr::null::<sys::spa_io_position>()));
+        let cycle2 = cycle.clone();
         let news = stream
             .add_local_listener::<()>()
             .state_changed(move |_, _, _, new| {
@@ -129,7 +151,15 @@ impl Source {
                     _ => {}
                 }
             })
+            .io_changed(move |_, _, id, area, _| {
+                if id == sys::SPA_IO_Position {
+                    cycle2.set(area as *const _);
+                }
+            })
             .process(move |stream, _| {
+                // The output that gives the beat plays what the programs made one beat before. So its own sound, and with it the
+                // mix, is one beat behind that of the programs. Safe: PipeWire says when this place is gone.
+                let ahead = !device && unsafe { cycle.get().as_ref() }.is_some_and(|c| c.clock.id == output.get());
                 // How long ago the first sample of a packet was at the device. For the monitor of an output this is nothing.
                 let delay = stream.time().map_or(0, |t| t.delay() as i128 * NS as i128 * t.rate().num as i128 / t.rate().denom.max(1) as i128);
                 let delay = (delay as i64).clamp(0, MOST_DELAY);
@@ -143,7 +173,8 @@ impl Source {
                         if let Some((pcm, silent)) = sound_in(b) {
                             let n = pcm.len() as i64 / 2;
                             let ts = if (*b).time > 0 { (*b).time as i64 - delay } else { now() - n * NS / RATE };
-                            lanes.borrow_mut()[from as usize].packet(to_pos(ts, start), n, (!silent).then_some(pcm), &sh);
+                            let at = to_pos(ts, start) + if ahead { n } else { 0 };
+                            lanes.borrow_mut()[from.lane()].packet(at, n, (!silent).then_some(pcm), &sh);
                         }
                         stream.queue_raw_buffer(b);
                     }
@@ -157,6 +188,34 @@ impl Source {
         stream.connect(Direction::Input, None, auto | StreamFlags::MAP_BUFFERS, &mut params).map_err(pw::err(what))?;
         Ok(Source { _news: news, stream, failed })
     }
+}
+
+/// One of our streams for a program, and the streams of the program that go there now.
+struct Place {
+    holders: Vec<u32>,
+    source: Source,
+}
+
+/// The name of a track. The first tracks have fixed names, and nothing else may have them.
+fn label(p: &Playback) -> String {
+    match &p.title[..] {
+        "" if p.program == MIX || p.program == REST || PARTS.contains(&&p.program[..]) => format!("{} (program)", p.program),
+        "" => p.program.clone(),
+        t => format!("{}: {t}", p.program),
+    }
+}
+
+/// The place for a new stream. `held`: how many streams go to each place now. `rings` are those of the places.
+/// A browser makes a new stream after each pause, so one that is free and had the same program is the best. The number after
+/// the last one: make a new place. None: all are in use.
+fn place(held: &[usize], rings: &[AudioRing], program: &str, name: &str) -> Option<usize> {
+    let find = |f: &dyn Fn(usize) -> bool| (0..held.len()).find(|i| f(*i));
+    let same = |i: usize| rings[i].program.0 == program;
+    find(&|i| held[i] == 0 && same(i) && rings[i].name == name)
+        .or_else(|| find(&|i| held[i] == 0 && same(i)))
+        .or_else(|| Some(held.len()).filter(|n| *n < PROGRAMS))
+        .or_else(|| find(&|i| held[i] == 0 && rings[i].silent()))
+        .or_else(|| find(&same))
 }
 
 /// The samples in a buffer, and if PipeWire says that they are silence.
@@ -201,12 +260,13 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
         r.iter_mut().for_each(|r| r.fill(end));
         end as i64 * FRAME
     };
-    let lanes: Lanes = Rc::new(RefCell::new([0; 4].map(|_| Lane::new(flushed))));
+    let lanes: Lanes = Rc::new(RefCell::new((0..4).map(|_| Lane::new(flushed)).collect()));
     let mut sources = vec![];
+    let output = Rc::new(Cell::new(0));
     for (mic, want) in [(false, desktop), (true, mic)] {
         if let Some(want) = want {
             let told = Told::default();
-            sources.push((Source::open(&link, if mic { From::Mic } else { From::Output }, want, &lanes, start, &sh, &told)?, mic, want, told));
+            sources.push((Source::open(&link, if mic { From::Mic } else { From::Output }, want, &lanes, start, &sh, &told, &output)?, mic, want, told));
             sh.devices.lock().unwrap()[mic as usize] = if want.is_empty() { "default".into() } else { want.into() };
         }
     }
@@ -214,24 +274,34 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
     let parts = || -> Result<Vec<Coder>> {
         let mut r = sh.rings.lock().unwrap();
         if r.len() == 1 {
-            let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
+            let parts = [r[0].twin(false, REST), r[0].twin(false, PARTS[1]), r[0].twin(false, PARTS[2])];
             r.extend(parts);
         }
-        (0..3).map(|_| Coder::new_quiet()).collect()
+        (1..r.len()).map(|_| Coder::new_quiet()).collect()
     };
     let mut coders: Vec<Coder> = vec![];
     if sources.len() > 1 || sh.rings.lock().unwrap().len() > 1 {
         coders = parts()?;
     }
-    // The programs that play, and our two streams for them. They are there from the first voice chat on.
+    // The programs that play, and our streams for them. Each one is there from the first moment on that it is necessary.
     let mut wires = desktop.map(|_| Wires::new(&link)).transpose()?;
-    let mut apart: Option<[Source; 2]> = None;
-    let told_voice = Told::default();
-    // How the parts are made, each from a moment on: does the game have its own lane, and does the mix need the voice chat?
-    let mut ways = std::collections::VecDeque::from([(i64::MIN, false, false)]);
+    let told_other = Told::default();
+    let open = |f: From| Source::open(&link, f, "", &lanes, start, &sh, &told_other, &output);
+    let rest = wires.as_ref().map(|_| open(From::Rest)).transpose()?;
+    let mut own_voice: Option<Source> = None;
+    let mut programs: Vec<Place> = vec![];
+    let mut full: Vec<u32> = vec![];
+    for i in 4..sh.rings.lock().unwrap().len() {
+        lanes.borrow_mut().push(Lane::new(flushed));
+        programs.push(Place { holders: vec![], source: open(From::Program(i - 4))? });
+    }
+    // Does the mix need the voice chat? Each from a moment on.
+    let mut ways = std::collections::VecDeque::from([(i64::MIN, false)]);
     let mut look = false;
+    // The number of the last program that got a place.
+    let mut marks = sh.rings.lock().unwrap().iter().map(|r| r.program.1).max().unwrap_or(0);
     let mut pcm = [0i16; FRAME as usize * 2];
-    let mut parts_pcm = [[0i16; FRAME as usize * 2]; 4];
+    let mut parts_pcm = vec![[0i16; FRAME as usize * 2]; 4 + PROGRAMS];
     let mut next = now();
     let mut look_at = 0;
     while !sh.quit.load(Ordering::Relaxed) {
@@ -244,25 +314,72 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
             if std::mem::take(&mut look) {
                 w.again();
             }
-            let id = |i: usize| apart.as_ref().map(|a| a[i].stream.node_id());
-            let ends = Ends { desktop: sources[0].0.stream.node_id(), game: id(0), voice: id(1) };
+            let id = |s: &Option<Source>| s.as_ref().map(|s| s.stream.node_id());
+            let ends = Ends {
+                desktop: sources[0].0.stream.node_id(),
+                voice: id(&own_voice),
+                rest: id(&rest),
+                programs: programs.iter().flat_map(|p| p.holders.iter().map(|h| (*h, p.source.stream.node_id()))).collect(),
+                full: full.clone(),
+            };
             if let Some(p) = w.update(&ends, want.is_empty()) {
-                if !p.voice.is_empty() && apart.is_none() {
-                    let open = |f| Source::open(&link, f, "", &lanes, start, &sh, &told_voice);
-                    apart = Some([open(From::Game)?, open(From::Voice)?]);
+                output.set(p.output);
+                if !(p.voice.is_empty() && p.programs.is_empty()) && coders.is_empty() {
+                    coders = parts()?;
+                }
+                if !p.voice.is_empty() && own_voice.is_none() {
+                    own_voice = Some(open(From::Voice)?);
                     look = true;
-                    if coders.is_empty() {
-                        coders = parts()?;
+                }
+                if !coders.is_empty() {
+                    let was = std::mem::take(&mut full);
+                    programs.iter_mut().for_each(|x| x.holders.retain(|h| p.programs.iter().any(|p| p.id == *h)));
+                    for new in &p.programs {
+                        let mut r = sh.rings.lock().unwrap();
+                        if programs.iter().any(|x| x.holders.contains(&new.id)) {
+                            continue;
+                        }
+                        let Some(i) = place(&programs.iter().map(|x| x.holders.len()).collect::<Vec<_>>(), &r[4..], &new.program, &label(new)) else {
+                            full.push(new.id);
+                            look |= !was.contains(&new.id);
+                            continue;
+                        };
+                        look = true;
+                        if i == programs.len() {
+                            let (ring, at) = (r[0].twin(false, ""), lanes.borrow()[0].flushed);
+                            r.push(ring);
+                            lanes.borrow_mut().push(Lane::new(at));
+                            coders.push(Coder::new_quiet()?);
+                            programs.push(Place { holders: vec![], source: open(From::Program(i))? });
+                        }
+                        if r[4 + i].program.0 != new.program {
+                            marks += 1;
+                            r[4 + i].program = (new.program.clone(), marks);
+                        }
+                        programs[i].holders.push(new.id);
+                    }
+                    if full != was && !full.is_empty() {
+                        crate::log::note(format!("{} streams play. The last ones are together in the track \"{REST}\"", p.programs.len()));
+                    }
+                    // The names, also of those that began something else.
+                    let mut r = sh.rings.lock().unwrap();
+                    for (i, x) in programs.iter().enumerate() {
+                        let Some(name) = x.holders.first().and_then(|h| p.programs.iter().find(|p| p.id == *h)).map(label) else { continue };
+                        let taken = |n: &str| r.iter().enumerate().any(|(k, r)| k != 4 + i && r.name == n);
+                        let name = (1..).map(|k| if k == 1 { name.clone() } else { format!("{name} {k}") }).find(|n| !taken(n)).unwrap();
+                        if r[4 + i].name != name {
+                            crate::log::note(format!("A track of its own: {name}"));
+                            r[4 + i].name = name;
+                        }
                     }
                 }
-                let was = *ways.back().unwrap();
-                if (was.1, was.2) != (p.game, p.elsewhere) {
+                *sh.playing.lock().unwrap() = p.programs.iter().map(label).chain(Some(format!("Voice: {}", p.voice)).filter(|_| !p.voice.is_empty())).collect::<Vec<_>>().join("\t");
+                if ways.back().unwrap().1 != p.elsewhere {
                     // New wires need a moment.
-                    let ms = if p.game || p.elsewhere { 100 } else { 0 };
-                    ways.push_back((to_pos(now() + ms * 1_000_000, start), p.game, p.elsewhere));
-                    if p.game || p.elsewhere {
-                        tell(&told_voice, format!("The voice chat has a track of its own: {}{}", p.voice, if p.elsewhere { " (on another device)" } else { "" }));
-                    }
+                    ways.push_back((to_pos(now() + if p.elsewhere { 100_000_000 } else { 0 }, start), p.elsewhere));
+                }
+                if !p.voice.is_empty() {
+                    tell(&told_other, format!("The voice chat has a track of its own: {}{}", p.voice, if p.elsewhere { " (on another device)" } else { "" }));
                 }
             }
         }
@@ -274,8 +391,10 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
         // No device was there. Look for one from time to time.
         if t >= look_at {
             look_at = t + 2 * NS;
+            // Maybe an old track is all silence now, and a stream without a place can have it.
+            look |= !full.is_empty();
             for (s, mic, want, told) in sources.iter_mut().filter(|s| s.0.failed.get()) {
-                *s = Source::open(&link, if *mic { From::Mic } else { From::Output }, want, &lanes, start, &sh, told)?;
+                *s = Source::open(&link, if *mic { From::Mic } else { From::Output }, want, &lanes, start, &sh, told, &output)?;
                 look = true;
             }
         }
@@ -284,8 +403,11 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
             while ways.get(1).is_some_and(|w| w.0 <= lanes[0].flushed) {
                 ways.pop_front();
             }
-            let (_, game, voice) = ways[0];
-            let mut on = [0, 1, 2, 3].map(|i| lanes[i].take(&mut parts_pcm[i]));
+            let (_, voice) = ways[0];
+            let mut on = [false; 4 + PROGRAMS];
+            for (i, l) in lanes.iter_mut().enumerate() {
+                on[i] = l.take(&mut parts_pcm[i]);
+            }
             if on[2] {
                 on[2] = mic_level(&mut parts_pcm[2], sh.mic_volume.load(Ordering::Relaxed));
             }
@@ -298,7 +420,8 @@ pub fn run(sh: Arc<AudioShared>, start: i64, desktop: Option<&str>, mic: Option<
             }
             coder.frame(&mut pcm, any, &mut |f| sh.rings.lock().unwrap()[0].push(f))?;
             for (i, c) in coders.iter_mut().enumerate() {
-                let from = if i == 0 && game { 3 } else { i };
+                // The ring of a part has one place more than its coder: the first ring is the mix.
+                let from = if i > 2 { i + 1 } else if i == 0 { 3 } else { i };
                 c.frame(&mut parts_pcm[from], on[from], &mut |f| sh.rings.lock().unwrap()[i + 1].push(f))?;
             }
         }
@@ -523,6 +646,30 @@ mod tests {
     }
 
     /// Measurement: the time for one minute of sound.
+    #[test]
+    fn places_for_streams() {
+        let sh = AudioShared::new(10, Default::default());
+        let ring = |program: &str, name: &str, sound: bool| {
+            let mut r = sh.rings.lock().unwrap()[0].twin(false, name);
+            r.program = (program.into(), 1);
+            r.push(Arc::from(if sound { &[1u8, 2][..] } else { &SILENT_FRAME[..] }));
+            r
+        };
+        let mut v = vec![ring("Firefox", "Firefox: a", true), ring("Firefox", "Firefox: b", true), ring("Mpv", "Mpv", false)];
+        // A tab goes on after a pause, another one too, and a third one while both play.
+        assert_eq!(place(&[0, 0, 1], &v, "Firefox", "Firefox: b"), Some(1));
+        assert_eq!(place(&[1, 0, 1], &v, "Firefox", "Firefox: c"), Some(1));
+        assert_eq!(place(&[1, 1, 1], &v, "Firefox", "Firefox: c"), Some(3));
+        // No room: a place that was silent for the whole replay, or one with the same program.
+        v.extend((3..PROGRAMS).map(|i| ring("X", &format!("X {i}"), true)));
+        let held: Vec<usize> = (0..PROGRAMS).map(|i| (i != 2) as usize).collect();
+        assert_eq!(place(&held, &v, "Spotify", "Spotify"), Some(2));
+        assert_eq!(place(&[1; PROGRAMS], &v, "Firefox", "Firefox: c"), Some(0));
+        assert_eq!(place(&[1; PROGRAMS], &v, "Spotify", "Spotify"), None);
+        let of = |program: &str, title: &str| label(&Playback { id: 1, program: program.into(), title: title.into() });
+        assert_eq!([of("Firefox", "A song"), of("Game", ""), of("OpenClip", "")], ["Firefox: A song", "Game (program)", "OpenClip (program)"]);
+    }
+
     #[test]
     #[ignore]
     fn time_for_one_minute() {

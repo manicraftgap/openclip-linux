@@ -557,7 +557,7 @@ pub fn no_video() -> windows::core::Error {
 struct Parts {
     sound: Arc<Tracks>,
     /// 1000 = no change.
-    level: [AtomicU32; 3],
+    level: [AtomicU32; crate::audio::SOUNDS],
 }
 
 impl Parts {
@@ -567,8 +567,8 @@ impl Parts {
         if !self.sound.on() {
             return;
         }
-        let level = [0, 1, 2].map(|i| self.level[i].load(Ordering::Relaxed) as f32 / 1000.0);
-        if level == [1.0; 3] {
+        let level = self.level.each_ref().map(|l| l.load(Ordering::Relaxed) as f32 / 1000.0);
+        if level == [1.0; crate::audio::SOUNDS] {
             // The user can change a level at any moment.
             return self.sound.go(time);
         }
@@ -616,7 +616,7 @@ pub unsafe fn loud(path: &Path, a: f64, b: f64) -> Result<bool> {
 /// The streams that together are the complete sound. Empty: there are fewer than two, or the clip is from OpenClip.
 /// Windows plays only the last track. In clips of other programs that can be the microphone alone.
 unsafe fn tracks_to_play(path: &Path, go_on: &dyn Fn() -> bool) -> Result<Vec<u32>> {
-    if crate::cut::parts(path).contains(&true) {
+    if crate::cut::parts(path).iter().any(|n| n.is_some()) {
         return Ok(vec![]);
     }
     let (list, len) = sounds(path)?;
@@ -698,7 +698,7 @@ impl Tracks {
                     // A clip does not need to have all three.
                     Self::short(&v.unwrap_or_default())
                 };
-                (0..3).map(one).collect()
+                (0..crate::audio::SOUNDS).map(one).collect()
             });
             CoUninitialize();
         });
@@ -912,7 +912,7 @@ impl IMFTransform_Impl for Louder_Impl {
                 #[cfg(test)]
                 tests::HEARD.lock().unwrap().push((s.GetSampleTime().unwrap_or(0) as f64 / 1e7, before, all.to_vec()));
             }
-            if g != 1.0 {
+            if g != 1.0 || self.parts.level.iter().any(|l| l.load(Ordering::Relaxed) > 1000) {
                 for x in all.iter_mut() {
                     *x = crate::cut::louder(*x, g);
                 }
@@ -1116,7 +1116,7 @@ impl Player {
     /// Returns at once. The player tells the window with `msg` when it is ready.
     pub fn open(path: &Path, hwnd: HWND, msg: u32) -> Player {
         let gain = Arc::new(AtomicU32::new(1000));
-        let parts = Arc::new(Parts { level: [1000, 1000, 1000].map(AtomicU32::new), ..Default::default() });
+        let parts = Arc::new(Parts { level: [1000; crate::audio::SOUNDS].map(AtomicU32::new), ..Default::default() });
         let tracks = Arc::new(Tracks::default());
         tracks.start(path);
         let start = Arc::new(Start::default());
@@ -1199,8 +1199,8 @@ impl Player {
             self.parts.sound.start_parts(&self.path);
         }
     }
-    /// Game, voice and microphone. 1.0 = no change.
-    pub fn levels(&self, v: [f32; 3]) {
+    /// Game, voice, microphone, and the programs. 1.0 = no change.
+    pub fn levels(&self, v: [f32; crate::audio::SOUNDS]) {
         self.parts.level.iter().zip(v).for_each(|(l, v)| l.store((v * 1000.0) as u32, Ordering::Relaxed));
     }
     pub unsafe fn play(&self, on: bool) {
@@ -1529,6 +1529,8 @@ mod tests {
     #[test]
     #[ignore]
     fn parts_change() {
+        let all = |v: [f32; 3]| std::array::from_fn(|i| v.get(i).copied().unwrap_or(1.0));
+        let three = |p: &Path| [0, 1, 2].map(|i| crate::cut::parts(p)[i].is_some());
         unsafe {
             let _ = windows::Win32::System::Ole::OleInitialize(None);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).unwrap();
@@ -1537,7 +1539,7 @@ mod tests {
             // Else the new one gets another name.
             let _ = std::fs::remove_file(&clip);
             crate::cut::tests::clip_with_parts(&clip);
-            assert_eq!(crate::cut::parts(&clip), [true; 3]);
+            assert_eq!(three(&clip), [true; 3]);
             let mut p = Player::open(&clip, HWND::default(), 0);
             let t = std::time::Instant::now();
             p.load_parts();
@@ -1549,7 +1551,7 @@ mod tests {
             // Almost no change: the sound from the parts must be equal to the mix of the file, also after jumps.
             for (at, level) in [(0.0, [0.998; 3]), (9.3, [0.998; 3]), (4.21, [0.998; 3]), (6.0, [0.5, 0.0, 1.0])] {
                 p.seek(at);
-                p.levels(level);
+                p.levels(all(level));
                 while p.seeking() {
                     p.update();
                     std::thread::sleep(std::time::Duration::from_millis(4));
@@ -1583,16 +1585,16 @@ mod tests {
             // Save: other levels, one part, and only the mix.
             let some = |v: &[f32]| tones(&v[48000..67200]);
             for (how, want, left) in [
-                (Sound { gain: 1.5, parts: [0.5, 0.0, 1.0], only_mix: false, ..Sound::SAME }, [0.14, 0.0, 0.27], [true, false, true]),
-                (Sound { gain: 1.0, parts: [0.0, 1.0, 0.0], only_mix: false, ..Sound::SAME }, [0.0, 0.18, 0.0], [false; 3]),
-                (Sound { gain: 1.0, parts: [1.0, 1.0, 0.25], only_mix: true, ..Sound::SAME }, [0.18, 0.18, 0.05], [false; 3]),
+                (Sound { gain: 1.5, parts: all([0.5, 0.0, 1.0]), only_mix: false, ..Sound::SAME }, [0.14, 0.0, 0.27], [true, false, true]),
+                (Sound { gain: 1.0, parts: all([0.0, 1.0, 0.0]), only_mix: false, ..Sound::SAME }, [0.0, 0.18, 0.0], [false; 3]),
+                (Sound { gain: 1.0, parts: all([1.0, 1.0, 0.25]), only_mix: true, ..Sound::SAME }, [0.18, 0.18, 0.05], [false; 3]),
                 (Sound::SAME, [0.18; 3], [true; 3]),
             ] {
                 let out = dir.join("changed.mp4");
                 let t = std::time::Instant::now();
                 make_cut(&clip, &out, 3.3, 7.7, &how).unwrap();
                 let ms = t.elapsed().as_millis();
-                assert_eq!(crate::cut::parts(&out), left);
+                assert_eq!(three(&out), left);
                 let mix = some(&pcm(&out, 0.0, 4.4).unwrap());
                 let each: Vec<_> = (0..3).filter(|i| left[*i]).map(|i| {
                     let one = dir.join("one.part");

@@ -468,10 +468,10 @@ impl App {
         // One more than the length, or 0. See `Shared::film_ms`.
         let film = of(&self.shared.film_ms).saturating_sub(1);
         format!(
-            "state={state}\nrecording={}\nrecording_ms={film}\nreplay_ms={}\nreplay_kb={}\ngame={}\nlast_clip={}\nscreen={}\nsrc_w={}\nsrc_h={}\nhz={:.0}\nw={}\nh={}\nfps={}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\nsound_device={}\nmic_device={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\nprivate={}\nworking={}\ncpu_ms={}\nfails={}\nversion={}",
+            "state={state}\nrecording={}\nrecording_ms={film}\nreplay_ms={}\nreplay_kb={}\ngame={}\nlast_clip={}\nscreen={}\nsrc_w={}\nsrc_h={}\nhz={:.0}\nw={}\nh={}\nfps={}\nencoder={}\nconversion={}\nlimit={}\nms={}\nframes={}\nlate={}\nimages={}\nencoded={}\nbytes={}\nring={}\nram={}\ndisk={}\nlost={}\nsound={}\ntracks={}\nplaying={}\nsound_device={}\nmic_device={}\nopens={}\njumps={}\nsaved_ms={}\nsaved_bytes={}\nprivate={}\nworking={}\ncpu_ms={}\nfails={}\nversion={}",
             self.filming() as u32, of(&self.shared.filled), of(&self.shared.size), self.watch.playing.as_ref().map_or("", |g| &g.name), self.last_saved,
             s.screen, s.source.0, s.source.1, s.source.2, s.video.0, s.video.1, s.video.2, s.encoder, s.conversion, s.limit, s.ms, s.frames, s.late, s.images, s.encoded, s.bytes,
-            s.ring, s.ram, s.disk as u32, s.lost, s.sound, s.tracks, s.devices[0], s.devices[1], s.opens, s.jumps, s.saved.0, s.saved.1,
+            s.ring, s.ram, s.disk as u32, s.lost, s.sound, s.tracks, s.playing, s.devices[0], s.devices[1], s.opens, s.jumps, s.saved.0, s.saved.1,
             memory("RssAnon"), memory("VmRSS"), cpu_ms(), of(&self.shared.fails), crate::update::VERSION
         )
     }

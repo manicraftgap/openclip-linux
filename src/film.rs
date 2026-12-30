@@ -250,8 +250,8 @@ fn take(w: &mut Writer, rx: Receiver<Msg>, waiting: &AtomicU64, shared: &Shared)
 
 // ---------------------------------------------------------------- the two files
 
-/// Kinds of entries in the list. 0 is the picture, 1 the mix, 2 to 4 are the parts. An entry has 12 bytes: the kind
-/// and the flags, a number, and the size in the data file.
+/// Kinds of entries in the list. 0 is the picture, 1 the mix, 2 to 4 are the parts, 5 to 16 are programs. An entry has 12
+/// bytes: the kind and the flags, a number, and the size in the data file.
 const VIDEO: u32 = 0;
 /// Silence before the first sound, in ms.
 const LEAD: u32 = 17;
@@ -261,9 +261,21 @@ const PARTS: u32 = 18;
 const GAME: u32 = 19;
 /// All before this entry is on the disk itself, and not only in the memory of Windows.
 const SAFE: u32 = 20;
+/// The kind `PROGRAM | kind of its sound << 8` begins a program: after this number of frames of the mix, and the length of its
+/// name. Then the text. The same kind again gives it another name.
+const PROGRAM: u32 = 21;
+/// A recording can have so many.
+const PROGRAMS: usize = 12;
 const KEY: u32 = 0x100;
 /// So often the data goes to the disk itself. A power cut takes no more than this.
 const SYNC: Duration = Duration::from_secs(2);
+
+/// A program in this recording: which one, see `AudioRing::program`, the name of its track, and the next sound frame.
+struct Program {
+    of: (String, u32),
+    name: String,
+    at: u64,
+}
 
 struct Writer {
     s: Setup,
@@ -279,6 +291,8 @@ struct Writer {
     sound: Option<[u64; 4]>,
     sound_first: u64,
     parts: bool,
+    /// The programs with a track of their own.
+    programs: Vec<Program>,
     /// How long each game was in front.
     games: Vec<(Option<String>, u32)>,
     game: Option<String>,
@@ -291,6 +305,13 @@ fn entry(v: &mut Vec<u8>, kind: u32, number: u32, size: u32) {
     for x in [kind, number, size] {
         v.extend_from_slice(&x.to_le_bytes());
     }
+}
+
+/// An entry with a text after it.
+fn entry_text(v: &mut Vec<u8>, kind: u32, number: u32, text: &str) {
+    entry(v, kind, number, text.len() as u32);
+    v.extend_from_slice(text.as_bytes());
+    zeros(v, text.len().next_multiple_of(4) - text.len());
 }
 
 fn head() -> Vec<u8> {
@@ -361,7 +382,7 @@ impl Writer {
         let filler = s.info.clone().map(|i| Filler::new(i, s.fps as u64 * 10));
         Ok(Writer {
             s, data, list, paths: (a, b), filler, batch: vec![], first: u64::MAX, next: 0, sound: None, sound_first: 0,
-            parts: false, games: vec![], game: None, buf: vec![], notes: vec![], synced: Instant::now(),
+            parts: false, programs: vec![], games: vec![], game: None, buf: vec![], notes: vec![], synced: Instant::now(),
         })
     }
 
@@ -391,11 +412,7 @@ impl Writer {
         let all: u32 = self.games.iter().map(|g| g.1).sum();
         let most = self.games.iter().filter(|g| g.0.is_some()).max_by_key(|g| g.1).filter(|g| g.1 * 4 >= all).and_then(|g| g.0.clone());
         if most != self.game {
-            let text = most.as_deref().unwrap_or("").as_bytes();
-            entry(&mut self.notes, GAME, 0, text.len() as u32);
-            self.notes.extend_from_slice(text);
-            let pad = self.notes.len().next_multiple_of(4) - self.notes.len();
-            zeros(&mut self.notes, pad);
+            entry_text(&mut self.notes, GAME, 0, most.as_deref().unwrap_or(""));
             self.game = most;
         }
     }
@@ -420,15 +437,40 @@ impl Writer {
                 }
             }
             if let Some(at) = &mut self.sound {
+                let from = at[0];
                 if !self.parts && rings.len() >= 4 {
                     self.parts = true;
                     *at = [at[0]; 4];
                     entry(&mut self.notes, PARTS, (at[0] - self.sound_first) as u32, 0);
                 }
-                for (i, r) in rings.iter().take(if self.parts { 4 } else { 1 }).enumerate() {
-                    let (got, frames) = r.range(at[i], to);
+                // Which ring goes to which track. A ring can get another program later, when it holds only silence.
+                let mut ways: Vec<(usize, usize)> = (0..if self.parts { 4 } else { 1 }).map(|i| (i, i)).collect();
+                for (i, r) in rings.iter().enumerate().skip(4) {
+                    let same = self.programs.iter().position(|p| p.of == r.program);
+                    // The program was here before, and its ring went to another one.
+                    let before = || self.programs.iter().position(|p| p.of.0 == r.program.0 && !rings.iter().any(|r| r.program == p.of));
+                    let k = same.or_else(before).unwrap_or(self.programs.len());
+                    if k == self.programs.len() {
+                        if k == PROGRAMS {
+                            // Its sound is only in the mix.
+                            continue;
+                        }
+                        self.programs.push(Program { of: r.program.clone(), name: String::new(), at: from });
+                    }
+                    let p = &mut self.programs[k];
+                    p.of.clone_from(&r.program);
+                    if p.name != r.name {
+                        p.name.clone_from(&r.name);
+                        entry_text(&mut self.notes, PROGRAM | (5 + k as u32) << 8, (from - self.sound_first) as u32, &r.name);
+                    }
+                    ways.push((i, 4 + k));
+                }
+                for (ring, i) in ways {
+                    let r = &rings[ring];
+                    let at = if i < 4 { &mut at[i] } else { &mut self.programs[i - 4].at };
+                    let (got, frames) = r.range(*at, to);
                     // The disk was so slow that the buffer dropped some. The rest stays in sync.
-                    let lost = if frames.is_empty() { 0 } else { got - at[i] };
+                    let lost = if frames.is_empty() { 0 } else { got - *at };
                     for _ in 0..lost {
                         self.buf.extend_from_slice(&SILENT_FRAME);
                         entry(&mut self.notes, i as u32 + 1, 0, SILENT_FRAME.len() as u32);
@@ -437,7 +479,7 @@ impl Writer {
                         self.buf.extend_from_slice(f);
                         entry(&mut self.notes, i as u32 + 1, 0, f.len() as u32);
                     }
-                    at[i] += lost + frames.len() as u64;
+                    *at += lost + frames.len() as u64;
                 }
             }
         }
@@ -566,9 +608,11 @@ struct Listed {
     /// How long each picture stays, in frames: number of pictures, length.
     lengths: Vec<(u32, u32)>,
     keys: Vec<u32>,
-    sound: [Track; 4],
+    sound: [Track; 4 + PROGRAMS],
     lead: u32,
     parts: Option<u32>,
+    /// The programs: the name, and where its track begins, in frames of the mix.
+    programs: Vec<(String, u32)>,
     game: Option<String>,
     /// The end of the data that the list knows.
     end: u64,
@@ -598,7 +642,7 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
     }
     let mut f = Listed {
         fps: u32_at(8)?, size: (u32_at(12)?, u32_at(16)?), time, sets, video: Track::default(), lengths: vec![], keys: vec![],
-        sound: Default::default(), lead: 0, parts: None, game: None, end: head().len() as u64, read: at, unsure: vec![],
+        sound: Default::default(), lead: 0, parts: None, programs: vec![], game: None, end: head().len() as u64, read: at, unsure: vec![],
     };
     if !(1..=1000).contains(&f.fps) || f.sets[0].len() < 4 || f.sets[1].is_empty() {
         return None;
@@ -609,7 +653,8 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
         at += 12;
         let track = kind & 0xff;
         match track {
-            0..=4 => {
+            // A program needs its name first.
+            0..=16 if track < 5 || (track as usize) < 5 + f.programs.len() => {
                 if size == 0 || f.end + size as u64 > limit || number as u64 > LONGEST * f.fps as u64 {
                     break;
                 }
@@ -641,6 +686,17 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
                 f.game = Some(String::from_utf8_lossy(text).into_owned()).filter(|t| !t.is_empty());
                 at += (size as usize).next_multiple_of(4);
             }
+            PROGRAM => {
+                let Some(text) = b.get(at..at + size as usize) else { break };
+                let n = f.programs.len();
+                let (text, k) = (String::from_utf8_lossy(text).into_owned(), (kind >> 8).wrapping_sub(5) as usize);
+                match f.programs.get_mut(k) {
+                    Some(p) => p.0 = text,
+                    None if k == n && k < PROGRAMS => f.programs.push((text, number.min(f.sound[0].sizes.len() as u32))),
+                    None => break,
+                }
+                at += (size as usize).next_multiple_of(4);
+            }
             _ => break,
         }
         f.read = at;
@@ -655,14 +711,15 @@ fn read_list(b: &[u8], limit: u64) -> Option<Listed> {
 
 impl Listed {
     /// The sound tracks of the file: the mix, then the parts when at least two of them have sound.
-    fn tracks(&self) -> Vec<(Track, &'static str)> {
+    fn tracks(&self) -> Vec<(Track, &str)> {
         let mut v = vec![];
         if self.sound[0].sizes.is_empty() {
             return v;
         }
-        v.push((self.sound[0].clone(), "OpenClip"));
+        v.push((self.sound[0].clone(), audio::MIX));
         if let Some(from) = self.parts {
-            for (i, own) in self.sound[1..].iter().enumerate() {
+            let names = [audio::REST, audio::PARTS[1], audio::PARTS[2]].map(|n| (n, from)).into_iter().chain(self.programs.iter().map(|p| (&p.0[..], p.1)));
+            for (i, (own, (name, from))) in self.sound[1..].iter().zip(names).enumerate() {
                 // Before there were parts, all sound was sound of the game. Its samples lie in the file one time only.
                 let mut t = if i == 0 { self.sound[0].cut(from as usize) } else { Track::default() };
                 while i > 0 && (t.sizes.len() as u32) < from {
@@ -673,7 +730,7 @@ impl Listed {
                 t.sizes.extend(&own.sizes);
                 t.runs.extend(&own.runs);
                 if t.sound() {
-                    v.push((t, audio::PARTS[i]));
+                    v.push((t, name));
                 }
             }
             if v.len() < 3 {
@@ -1233,6 +1290,14 @@ mod tests {
         for i in 0..40u32 {
             entry(&mut list, [VIDEO | KEY, 1, 1, LEAD, PARTS, 2, 3, 4][i as usize % 8], i % 3, 10 + i);
         }
+        entry_text(&mut list, PROGRAM | 5 << 8, 7, "Firefox");
+        entry(&mut list, 5, 0, 30);
+        entry_text(&mut list, PROGRAM | 5 << 8, 9, "Firefox: a tab");
+        let l = read_list(&list, u64::MAX).unwrap();
+        let t = l.tracks();
+        let (t, name) = t.last().unwrap();
+        assert_eq!((*name, t.sizes.len(), t.sizes[6], t.sizes[7]), ("Firefox: a tab", 8, SILENT_FRAME.len() as u32, 30));
+        drop(l);
         for n in 0..list.len() {
             if let Some(l) = read_list(&list[..n], u64::MAX) {
                 l.moov();
@@ -1282,7 +1347,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         {
             let mut r = sh.rings.lock().unwrap();
-            let parts = [r[0].twin(true), r[0].twin(false), r[0].twin(false)];
+            let parts = [r[0].twin(true, audio::REST), r[0].twin(false, "Voice"), r[0].twin(false, "Microphone"), r[0].twin(false, "Firefox")];
             r.extend(parts);
         }
         // The third part stays silent.

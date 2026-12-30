@@ -1,7 +1,7 @@
 //! The sound of a clip as 48 kHz stereo: for the player, for the line of the loudness in the timeline, and for a cut.
 //! `cut::Reader` finds the blocks in the file, and libavcodec decodes them.
 
-use crate::audio::RATE;
+use crate::audio::{RATE, SOUNDS};
 use crate::av::{self, ff};
 use crate::cut::{Overlap, Reader};
 use std::io::{Error, Result};
@@ -203,9 +203,9 @@ impl Ears {
         Ok(Ears(v))
     }
 
-    /// The separate sounds: game, voice and microphone.
-    pub fn parts(path: &Path) -> [Option<Ear>; 3] {
-        let mut out = [None, None, None];
+    /// The separate sounds: game, voice, microphone, and the programs.
+    pub fn parts(path: &Path) -> [Option<Ear>; SOUNDS] {
+        let mut out = [const { None }; SOUNDS];
         for (r, part) in Reader::sounds(path).unwrap_or_default() {
             if let Some(i) = part {
                 out[i] = Ear::open(r).ok();

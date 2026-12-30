@@ -1,9 +1,10 @@
 //! OpenClip does not update itself on Linux: the program is a file of the package manager, and nobody can write to
-//! `/nix/store`. `nix flake update` brings a new version.
+//! `/nix/store`. `nix flake update` brings a new version. But the recorder from before goes on after that, and the window has a
+//! button to start the new one: here `New` means this.
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// What the window for Windows knows about a new version. Here it is always `Unknown`, and the window shows nothing of this.
+/// What the window knows about a new version.
 #[allow(dead_code)]
 #[derive(Clone, PartialEq, Debug)]
 pub enum State {
@@ -18,7 +19,10 @@ pub enum State {
 #[allow(dead_code)]
 impl State {
     pub fn version(&self) -> Option<&str> {
-        None
+        match self {
+            State::New(v) | State::Loading(v, _) => Some(v),
+            _ => None,
+        }
     }
 }
 
@@ -38,6 +42,16 @@ pub fn look() -> State {
 }
 
 #[allow(dead_code)]
+/// End the old recorder. The window starts the new one then.
 pub fn install(_: &str, _: &dyn Fn(f32)) -> bool {
-    false
+    use std::time::Duration;
+    let _ = crate::ask::ask("quit", Some(Duration::from_secs(10)));
+    let t = std::time::Instant::now();
+    while std::os::unix::net::UnixStream::connect(crate::ask::socket()).is_ok() {
+        if t.elapsed().as_secs() > 10 {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }

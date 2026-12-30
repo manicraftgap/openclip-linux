@@ -1,14 +1,14 @@
 # OpenClip on Linux
 
 The port for Wayland, PipeWire and `xdg-desktop-portal`. Made for NixOS with Hyprland, from OpenClip 0.3.0 (commit
-`8a46223`). The Windows version stays in the same files. There are two programs:
+`8a46223`, with the README of `b9ea95b`). The Windows version stays in the same files. There are two programs:
 
-* **`openclip`**, the recorder: the replay, clips, recordings from start to stop, game, voice chat and microphone with their
-  own tracks, the command line for key bindings, the tray icon, popups, restart after faults, and rescue of a recording after a
-  crash.
+* **`openclip`**, the recorder: the replay, clips, recordings from start to stop, a track of its own for the game, the voice
+  chat, the microphone and each other program that plays, the command line for key bindings, the tray icon, popups, restart after
+  faults, and rescue of a recording after a crash.
 * **`openclip-ui`**, the window: the library with search, sort, favorites, names, delete and undo, the settings, and the state
-  of the recorder with its orders. The viewer and the editor play the clips with their sound, the editor saves cuts, and
-  "Copy for Discord" makes a file below the limit of Discord and puts it into the clipboard.
+  of the recorder with its orders. The viewer and the editor play the clips with their sound, the editor saves cuts with another
+  loudness for each program, and "Copy for Discord" makes a file below the limit of Discord and puts it into the clipboard.
 
 The Discord status shows the game while OpenClip records. It is off until you turn it on in the settings.
 
@@ -111,7 +111,7 @@ New for Linux, in `src/linux/` and `src/os/linux.rs`, about 5 000 lines and 1 00
 | `portal.rs`, `capture.rs`, `pw.rs` | DXGI duplication, `screens.rs` | ScreenCast portal, PipeWire stream: DMA-BUF, else RAM |
 | `card.rs` | `convert.hlsl`, the video processor | EGL and OpenGL without a window: the same BT.709 numbers on the graphics card |
 | `cuda.rs` | The Direct3D texture of the encoder | From OpenGL to NVENC on an NVIDIA card, not through RAM |
-| `wires.rs` | The search for a voice chat program | The programs that play, from the registry of PipeWire |
+| `wires.rs` | The search for a voice chat program | The programs that play, each with its name, from the registry of PipeWire |
 | `nv12.rs` | `convert.hlsl` and its `.cso` files | The same BT.709 numbers, AVX2 with a plain way beside it |
 | `encoder.rs`, `av.rs` | Media Foundation H.264 | libavcodec: NVENC, VA-API, x264 |
 | `audio.rs` | WASAPI, Media Foundation AAC | PipeWire streams, AAC of libavcodec |
@@ -413,8 +413,8 @@ screen with 120 or 240 Hz has even motion. With 165 Hz the distances are still 1
 change that.
 
 **The voice chat.** The mix does not change: it is the sound of the output. While Discord, Vesktop, TeamSpeak, Mumble or a
-similar program plays (the list is in `wires.rs`), its streams also go to the track "Voice", and all others to "Game". The editor
-shows a slider for each one. This is right behind an equalizer such as EasyEffects too. When the voice chat plays on another
+similar program plays (the list is in `wires.rs`), its streams also go to the track "Voice", with
+a slider in the editor. This is right behind an equalizer such as EasyEffects too. When the voice chat plays on another
 device than the game, for example a headset, it is in the mix now. If a device is chosen in the settings, only that one counts.
 
 **The edges in the window.** A clip smaller than its place had a dark first line and column: the video surface has a border, and
@@ -429,8 +429,7 @@ recording itself was right: at 2560 x 1600, each pixel of the edge is at most 1 
   software driver takes normal memory for a DMA-BUF. Each way in which it can fail ends in a good recording.
 * The way to NVENC, with stand-ins for `libcuda.so.1` and `libnvidia-encode.so.1`, made from NVIDIA's headers. They stop the
   program after a wrong order of calls.
-* The voice chat, live, with PipeWire 1.0 and 1.6, and WirePlumber 0.4 and 0.5: the same device, another one, an equalizer. The
-  tracks "Game" and the mix are at most 0.5 ms apart.
+* The voice chat, live, with PipeWire 1.0 and 1.6, and WirePlumber 0.4 and 0.5: the same device, another one, an equalizer.
 
 **Not checked** here: a real NVIDIA, AMD or Intel driver, Hyprland itself, and the names that Discord gives its streams today.
 
@@ -456,6 +455,37 @@ The test `the_video_is_in_its_hole` has the rule of Hyprland and checks it for e
 Flatpak and Snap, and Vesktop uses the same one. The picture of the game comes from Discord's public list, with `curl`, one time
 for each game. The wrapper of `openclip` has `curl` for it, and without it the status shows the logo. Checked with a stand-in for
 Discord: it starts later, the replay is paused, the switch goes off.
+
+**A track for each stream.** New clips and recordings have a track for each line that a mixer such as wiremix shows in its playback
+list: the game, each tab of a browser, a music player. The name is that of the program and of what it plays, for example "Firefox:
+SoundCloud". The speaker button of the editor shows a slider for each one, from off to 200 %, and 100 % is in the middle. The mix
+is still the sound of the output, so another player plays the file as before.
+
+* Nothing guesses which program is the game. "Voice" has the programs for voice chat of the first list in `wires.rs`. Voice chat in
+  a browser is a tab like others.
+* A browser makes a new stream after a pause. It goes on in the same track. When the title changes, the track has the last one.
+* Firefox gives the title of the tab. Chromium gives none, so its tabs are "Chromium" and "Chromium 2".
+* Short sounds of the desktop, with the role of a notification, are together in "Notifications".
+* Ten streams at a time. With more, a new one takes the place of one that ended and was silent for the whole replay. Else it shares a
+  track with the same program, or goes to "Other". A recording can have 12 such tracks.
+* Only what plays on the output of the clip counts, except the voice chat.
+* Each stream that plays costs about 1 % of one processor for its encoder, and 20 KB for each second of the replay. A silent one
+  costs nothing. Measured: 2.4 % for one, 3.7 % for two, 7 % for five.
+* The titles are in the file. "Copy for Discord" has only the mix, without them. Clips from before have only the tracks that they had.
+
+`openclip --status` prints them in the line `playing`, and the window in Settings, "Technical values", "Playing now".
+
+The separate tracks were one beat of PipeWire before the mix, up to 43 ms here: an output plays what the programs made one beat
+before. Now they are at the same place, to the sample. An equalizer adds a delay of its own, and this is not measured.
+
+**A recorder from before an update.** `nixos-rebuild switch` does not end the recorder that runs. So after an update the window can be
+new and the recorder old, until you log out. A recorder from before the last two stages makes only "Game" and "Voice", with all
+other programs in "Game". The window sees this now and shows the button "Restart recorder". The replay in RAM begins again then.
+
+Checked live, with programs that speak to PipeWire and to its PulseAudio layer: two tabs whose titles change, one that pauses, a game,
+voice chat, a notification, an equalizer, another device, 9 programs, a long recording, a microphone, a new start of PipeWire. In the
+window: the sliders, the sound at the output, the saved file, and the button with a recorder of the stage before. **Not checked**
+here: Firefox, Spotify and Discord themselves.
 
 **Left out on purpose:** the player decodes on the processor. The card could do it, but on a laptop each clip would first wake up
 the NVIDIA card, and open later.

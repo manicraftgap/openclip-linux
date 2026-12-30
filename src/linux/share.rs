@@ -338,7 +338,7 @@ mod tests {
             assert_eq!(v.iter().map(|x| x.0).collect::<Vec<_>>(), (first..first + (len * FPS as f64).round() as usize).collect::<Vec<_>>());
             assert!(v.iter().enumerate().all(|(i, x)| (x.1 - i as f64 / FPS as f64).abs() < 0.002), "{v:?}");
             // Only the mix is in the copy.
-            assert_eq!((Reader::sounds(&q).unwrap().len(), cut::parts(&q)), (1, [false; 3]));
+            assert_eq!((Reader::sounds(&q).unwrap().len(), cut::parts(&q).iter().flatten().count()), (1, 0));
             let want: Vec<f64> = (1..6).map(|t| t as f64 - a).filter(|t| *t > 0.03 && *t < len).collect();
             let mut got = marks(&q, len);
             got.retain(|t| *t > 0.03);

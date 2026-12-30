@@ -16,7 +16,7 @@
 //! it shows the pictures later, not earlier. So the picture never gets one. Files with B frames have
 //! negative display offsets instead, which all players read correctly.
 
-use crate::audio::{Aac, FRAME, PARTS, RATE};
+use crate::audio::{Aac, FRAME, MIX, PARTS, RATE, SOUNDS};
 use crate::mp4::{bx, mp4a, u16b, u32b, zeros, MATRIX};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -46,8 +46,10 @@ const OWN: u64 = 1 << 63;
 #[derive(Clone)]
 struct Track {
     video: bool,
-    /// One of `audio::PARTS`: a separate sound that is also in the mix. Players must not play it.
+    /// A separate sound that is also in the mix: one of `audio::PARTS`, or after them a program. Players must not play it.
     part: Option<usize>,
+    /// The name of a sound.
+    name: String,
     scale: u32,
     size: (u32, u32),
     /// Complete boxes, taken over without a change.
@@ -335,7 +337,7 @@ fn mkv_track(d: &[u8]) -> Option<(u64, Track)> {
             });
         }) }
     }
-    Some((nr, Track { video, part: None, scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: (get(0x86)?.to_vec(), private.to_vec()) }))
+    Some((nr, Track { video, part: None, name: String::new(), scale: scale.max(1), size, hdlr, head, stsd, tkhd_matrix: MATRIX, samples: vec![], zero: 0, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: (get(0x86)?.to_vec(), private.to_vec()) }))
 }
 
 /// Read the index of a file: the `ftyp` box and all sound and picture tracks.
@@ -389,6 +391,14 @@ fn index(f: &mut File) -> io::Result<(Vec<u8>, Vec<Track>)> {
             v.push(t);
         }
     }
+    // The other sounds that are off belong to programs, but only next to a mix of OpenClip.
+    if v.iter().any(|t| !t.video && t.part.is_none() && t.name == MIX) {
+        let mut nr = PARTS.len()..SOUNDS;
+        for t in v.iter_mut().filter(|t| t.part == Some(SOUNDS)) {
+            t.part = nr.next();
+        }
+    }
+    v.iter_mut().filter(|t| t.part == Some(SOUNDS)).for_each(|t| t.part = None);
     Ok((ftyp, v))
 }
 
@@ -503,8 +513,11 @@ fn track(t: &[u8], movie: u32, size: u64) -> io::Result<Option<Track>> {
     let frame = if video { (be32(tkhd, m + 36)?, be32(tkhd, m + 40)?) } else { (0, 0) };
     // Only OpenClip has tracks with these names that are off.
     let name = h.get(24..).unwrap_or(&[]).split(|b| *b == 0).next().unwrap_or(&[]);
-    let part = PARTS.iter().position(|p| p.as_bytes() == name).filter(|_| !video && be32(tkhd, 0).map_or(false, |f| f & 1 == 0));
-    Ok(Some(Track { video, part, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: Default::default() }))
+    let name = if video { String::new() } else { String::from_utf8_lossy(name).into_owned() };
+    let off = !name.is_empty() && be32(tkhd, 0).map_or(false, |f| f & 1 == 0);
+    // `index` knows if this is a program.
+    let part = off.then(|| PARTS.iter().position(|p| *p == name).unwrap_or(SOUNDS));
+    Ok(Some(Track { video, part, name, scale, size: frame, hdlr: hdlr.to_vec(), head, stsd, tkhd_matrix, samples, zero, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: Default::default() }))
 }
 
 impl Track {
@@ -670,8 +683,8 @@ pub fn louder(x: f32, gain: f32) -> f32 {
 pub struct Sound {
     /// 1.0 = no change.
     pub gain: f32,
-    /// Game, voice and microphone. 0.0 = off, 1.0 = no change.
-    pub parts: [f32; 3],
+    /// Game, voice, microphone, and the programs. 0.0 = off, 1.0 = no change.
+    pub parts: [f32; SOUNDS],
     /// Only the mix goes to the new file.
     pub only_mix: bool,
     pub no_video: bool,
@@ -680,7 +693,7 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub const SAME: Sound = Sound { gain: 1.0, parts: [1.0; 3], only_mix: false, no_video: false, bitrate: 0 };
+    pub const SAME: Sound = Sound { gain: 1.0, parts: [1.0; SOUNDS], only_mix: false, no_video: false, bitrate: 0 };
 }
 
 /// Compares sound tracks: which ones are also inside of another track? Many programs write a mix and its parts,
@@ -844,10 +857,13 @@ fn aac_header(e: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// The names of the separate sounds: `audio::PARTS`, then the programs. None: the clip does not have it.
+pub type Names = [Option<String>; SOUNDS];
+
 /// Which separate sounds the clip has.
-pub fn parts(src: &Path) -> [bool; 3] {
+pub fn parts(src: &Path) -> Names {
     let list = File::open(src).and_then(|mut f| index(&mut f)).map_or(vec![], |x| x.1);
-    [0, 1, 2].map(|i| list.iter().any(|t| t.part == Some(i)))
+    std::array::from_fn(|i| list.iter().find(|t| t.part == Some(i)).map(|t| t.name.clone()))
 }
 
 /// Write one separate sound of a clip from `a` to `b` seconds to its own file. Returns the place of `a` in that file.
@@ -1429,7 +1445,7 @@ pub mod tests {
                 c.frame(&mut pcm, t != 2 || on(1, b * FRAME + FRAME - 1), &mut |f| frames.push(f)).unwrap();
             }
             frames.drain(..late);
-            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { "OpenClip" } else { PARTS[t - 1] } }
+            AudioInfo { frames, lead_ms: 0, bitrate: AAC_BITRATE, name: if t == 0 { MIX } else { PARTS[t - 1] }.into() }
         }).collect();
         mp4::write(out, &VideoInfo { width: v.size.0 >> 16, height: v.size.1 >> 16, fps, sps, pps, pps2: None }, &frames, &sound).unwrap();
         len
@@ -1480,7 +1496,7 @@ pub mod tests {
                 c.frame(&mut pcm, true, &mut |f| frames.push(f)).unwrap();
             }
             frames.drain(..late);
-            AudioInfo { frames, lead_ms: 7, bitrate: AAC_BITRATE, name }
+            AudioInfo { frames, lead_ms: 7, bitrate: AAC_BITRATE, name: name.to_string() }
         };
         let clip = |p: &Path, fps: u32, count: u64, names: &[&'static str]| {
             let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, fps as u8];
@@ -1508,7 +1524,7 @@ pub mod tests {
         let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
         for size in [10_000_000, 30_000_000] {
             let frames: Vec<Frame> = (0..200).map(|i| Frame { data: crate::ring::large(&store, size), key: i % 30 == 0, index: i }).collect();
-            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: "OpenClip" };
+            let sound = AudioInfo { frames: (0..150).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: MIX.into() };
             let (head, data) = mp4::header(&VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound]);
             assert_eq!(data, 200 * size as u64 + 150 * 9);
             let end = head.len() as u64 + data;
@@ -1531,8 +1547,9 @@ pub mod tests {
         let (good, test, out) = (dir.join("good.mp4"), dir.join("test"), dir.join("out.mp4"));
         let sps = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 60];
         let frames: Vec<Frame> = (0..90).map(|i| Frame { data: vec![0, 0, 0, 1, 0x65].into(), key: i % 30 == 0, index: i }).collect();
-        let sound = |name| AudioInfo { frames: (0..70).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name };
-        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("OpenClip"), sound(PARTS[0]), sound(PARTS[1])]).unwrap();
+        let sound = |name: &str| AudioInfo { frames: (0..70).map(|_| vec![1u8; 9].into()).collect(), lead_ms: 0, bitrate: AAC_BITRATE, name: name.into() };
+        mp4::write(&good, &VideoInfo { width: 640, height: 360, fps: 60, sps: &sps, pps: &[0x68, 0xee, 0x3c, 0x80], pps2: None }, &frames, &[sound("OpenClip"), sound(PARTS[0]), sound(PARTS[1]), sound("Firefox")]).unwrap();
+        assert_eq!(parts(&good)[..5], [Some("Game".to_string()), Some("Voice".into()), None, Some("Firefox".into()), None]);
         let mp4 = std::fs::read(&good).unwrap();
         // Header, segment, one track, a cluster with three blocks.
         let el = |id: &[u8], v: &[u8]| [id, &[0x40 | (v.len() >> 8) as u8, v.len() as u8], v].concat();
@@ -1555,7 +1572,7 @@ pub mod tests {
             x ^= x << 5;
             x as usize % n
         };
-        for (d, index) in [(&mp4, mp4.len() - 90 * 5 - 210 * 9), (&mkv, mkv.len())] {
+        for (d, index) in [(&mp4, mp4.len() - 90 * 5 - 280 * 9), (&mkv, mkv.len())] {
             for i in 0..1500 {
                 let mut d = d.clone();
                 for _ in 0..1 + i % 3 {
@@ -1576,7 +1593,7 @@ pub mod tests {
     fn b_frames_keep_their_time() {
         let show = [0, 3, 1, 2, 6, 4, 5];
         let samples = show.iter().enumerate().map(|(i, s)| Sample { at: 0, size: 1, dts: i as u64 * 1000, len: 1000, shift: (s + 2 - i as i32) * 1000, key: i == 0, sets: false }).collect();
-        let mut t = Track { video: true, part: None, scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: Default::default() };
+        let mut t = Track { video: true, part: None, name: String::new(), scale: 60000, size: (0, 0), hdlr: vec![], head: vec![], stsd: vec![], tkhd_matrix: MATRIX, samples, zero: 2000, own: vec![], sets: vec![], #[cfg(target_os = "linux")] other: Default::default() };
         // From picture 2 to the end of picture 5. Two early pictures, one late picture, one tick each.
         t.hide_outside(2.0 / 60.0, 6.0 / 60.0);
         let at: Vec<i64> = t.samples.iter().map(|s| s.dts as i64 + s.shift as i64).collect();
